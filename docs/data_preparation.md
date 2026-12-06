@@ -68,3 +68,8 @@ The CLI calls `require_ingestion_authorized()` before it opens the input file. I
 ## Important limitation
 
 This is not yet a reader for raw Parquet, MediaWiki XML, UCI TSV, phishing CSVs, NVD JSON, government APIs, World Bank API responses, textbooks or ebooks. The next development step is to implement and test those source-format readers one at a time. Source readers must never fetch data themselves until acquisition is explicitly authorised.
+
+
+## Privacy limitation
+
+This v1 pipeline does **not** perform automated personal-data detection or redaction. It preserves source text. Email addresses, phone numbers, names, signatures, account identifiers and other sensitive data may therefore remain in output. In particular, the phishing-email corpus must not be processed for downstream training until a separate privacy review and redaction step has been implemented and verified. Do not treat Unicode/script detection or general quality filtering as a privacy safeguard.
