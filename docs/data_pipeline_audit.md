@@ -81,9 +81,9 @@ Structured retrieval sources (`cisa-kev`, `nist-nvd`, `data-gov-in`, `world-bank
 - **Metadata retained (planned):** `cveID`, catalogue `catalogVersion`, `dateReleased`, `dateAdded`, `dueDate`, source commit SHA, licence (`CC0 1.0`).
 - **Rights considerations:** KEV repository data is CC0 1.0; third-party linked advisories, CISA marks, and DHS seal are excluded.
 - **Privacy and safety considerations:** Do not crawl/ingest linked third-party remediation pages; never flatten into pretraining prose; catalogue is not an exhaustive vulnerability inventory.
-- **Processing steps (blocked from text pipeline):** Blocked by `structured_retrieval_only=True`. Needs a dedicated structured retrieval-index reader and schema validator.
-- **Test coverage:** `tests/test_source_adapters.py` (schema validation + anti-flattening check).
-- **Current implementation status:** **Metadata-only** (missing structured KEV JSON/CSV reader & retrieval indexer).
+- **Processing steps (blocked from text pipeline):** Blocked by `structured_retrieval_only=True`. Structured reader `iter_cisa_kev_records` implemented in `data/retrieval_readers.py` (`scripts/read_retrieval.py`, gated by `require_ingestion_authorized` + `verify_manifest_for_input`); retrieval indexer remains future work.
+- **Test coverage:** `tests/test_source_adapters.py` (schema validation + anti-flattening check) + `tests/test_retrieval_readers.py`.
+- **Current implementation status:** **Structured retrieval reader implemented & verified (synthetic JSON/CSV fixtures); text flattening blocked**.
 
 ### 7. `nist-nvd` — NIST National Vulnerability Database (NVD)
 - **Classification:** Structured retrieval / reference data (`structured_retrieval`)
@@ -92,9 +92,9 @@ Structured retrieval sources (`cisa-kev`, `nist-nvd`, `data-gov-in`, `world-bank
 - **Metadata retained (planned):** `cve.id`, `sourceIdentifier`, `lastModified`, CVSS vectors/versions, reference URLs, feed `.meta` SHA-256.
 - **Rights considerations:** Government database with third-party references/CPE/CWE enrichment; linked third-party references are not automatically covered by one grant.
 - **Privacy and safety considerations:** Timestamped snapshots prevent stale vulnerability guidance; never flatten into pretraining text or fetch linked third-party URLs automatically.
-- **Processing steps (blocked from text pipeline):** Blocked by `structured_retrieval_only=True` in both `source_adapters.py` and `preparation.py`. Needs a dedicated NVD 2.0 reader & `.meta` SHA-256 verifier.
-- **Test coverage:** `tests/test_source_adapters.py` + `tests/test_preparation.py` (anti-flattening checks).
-- **Current implementation status:** **Metadata-only** (missing structured NVD 2.0 reader & retrieval indexer).
+- **Processing steps (blocked from text pipeline):** Blocked by `structured_retrieval_only=True` in both `source_adapters.py` and `preparation.py`. Structured reader `iter_nist_nvd_records` (with `.meta` SHA-256 verifier) implemented in `data/retrieval_readers.py` (`scripts/read_retrieval.py`); retrieval indexer remains future work.
+- **Test coverage:** `tests/test_source_adapters.py` + `tests/test_preparation.py` (anti-flattening checks) + `tests/test_retrieval_readers.py`.
+- **Current implementation status:** **Structured retrieval reader + `.meta` SHA-256 verifier implemented & verified (synthetic `.json.gz` + `.meta` fixtures); text flattening blocked**.
 
 ### 8. `data-gov-in` — Open Government Data Platform India
 - **Classification:** Structured retrieval / reference data (`structured_retrieval`)
@@ -103,9 +103,9 @@ Structured retrieval sources (`cisa-kev`, `nist-nvd`, `data-gov-in`, `world-bank
 - **Metadata retained (planned):** `dataset_id`, `resource_id`, ministry/department publisher, revision/updated timestamp, geographic scope, units, GODL attribution/DOI/URI.
 - **Rights considerations:** Government Open Data License - India (GODL) applies only to eligible, non-sensitive, shareable datasets; requires dataset-by-dataset licence and exclusion verification.
 - **Privacy and safety considerations:** Reject datasets containing personal, sensitive, or restricted records; preserve units and time periods without flattening tables into ungrounded prose.
-- **Processing steps (blocked from text pipeline):** Blocked by `structured_retrieval_only=True`. Needs resource-pinned CSV/JSON schema reader and retrieval indexer.
-- **Test coverage:** `tests/test_source_adapters.py` (resource ID validation & `structured_retrieval` category).
-- **Current implementation status:** **Metadata-only** (missing structured resource reader & retrieval indexer).
+- **Processing steps (blocked from text pipeline):** Blocked by `structured_retrieval_only=True`. Resource-pinned reader `iter_data_gov_in_records` implemented in `data/retrieval_readers.py` (`scripts/read_retrieval.py`); retrieval indexer remains future work.
+- **Test coverage:** `tests/test_source_adapters.py` (resource ID validation & `structured_retrieval` category) + `tests/test_retrieval_readers.py`.
+- **Current implementation status:** **Structured retrieval reader implemented & verified (synthetic resource-pinned CSV/JSON fixtures); text flattening blocked**.
 
 ### 9. `world-bank-open-data` — World Bank Open Data
 - **Classification:** Structured retrieval / reference data (`structured_retrieval`)
@@ -114,9 +114,9 @@ Structured retrieval sources (`cisa-kev`, `nist-nvd`, `data-gov-in`, `world-bank
 - **Metadata retained (planned):** `dataset_id`, `indicator_id`, `country_id`, period, value, unit, indicator definition, dataset-specific licence (`CC BY 4.0` default or ODbL/exception), retrieval timestamp.
 - **Rights considerations:** Default CC BY 4.0 for World Bank-produced open datasets, but third-party datasets carry other licences (including ODbL) that must be checked per dataset.
 - **Privacy and safety considerations:** Preserve missing-value vs zero semantics, units, and observation dates; never flatten numeric series into unattributed pretraining prose.
-- **Processing steps (blocked from text pipeline):** Blocked by `structured_retrieval_only=True`. Needs structured observation reader & retrieval indexer.
-- **Test coverage:** `tests/test_source_adapters.py` (indicator validation, `structured_retrieval_only` check).
-- **Current implementation status:** **Metadata-only** (missing structured observation reader & retrieval indexer).
+- **Processing steps (blocked from text pipeline):** Blocked by `structured_retrieval_only=True`. Observation reader `iter_world_bank_records` (preserving zero vs missing values and units) implemented in `data/retrieval_readers.py` (`scripts/read_retrieval.py`); retrieval indexer remains future work.
+- **Test coverage:** `tests/test_source_adapters.py` (indicator validation, `structured_retrieval_only` check) + `tests/test_retrieval_readers.py`.
+- **Current implementation status:** **Structured retrieval reader implemented & verified (synthetic JSON/CSV fixtures); text flattening blocked**.
 
 ### 10. `openstax` — OpenStax Textbooks
 - **Classification:** Conditional educational / literature reference (`conditional_reference`) — **RIGHTS HOLD**
