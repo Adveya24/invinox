@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 
 
@@ -7,6 +8,7 @@ DEFAULT_REGISTRY = (
     / "configs"
     / "dataset_registry.json"
 )
+SHA256_RE = re.compile(r"^[a-fA-F0-9]{64}$")
 
 
 def load_registry(path=DEFAULT_REGISTRY):
@@ -34,8 +36,10 @@ def find_dataset(dataset_id, path=DEFAULT_REGISTRY):
 
 def validate_training_readiness(dataset):
     required = {
+        "status": "candidate",
         "license_review_status": "cleared",
         "acquisition_status": "acquired",
+        "download_status": "acquired",
         "ingestion_status": "ingested",
         "training_status": "approved",
     }
@@ -49,17 +53,20 @@ def validate_training_readiness(dataset):
 
     if not dataset.get("license_review_note") or not dataset.get("license_evidence_url"):
         raise PermissionError("Recorded rights review evidence is missing")
-    if not dataset.get("source_version_pin"):
-        raise PermissionError("Immutable source version is missing")
-    if not dataset.get("files_manifest_uri") or not dataset.get("files_manifest_sha256"):
-        raise PermissionError("Acquisition file manifest or its SHA-256 is missing")
-    if not dataset.get("ingestion_manifest_sha256"):
-        raise PermissionError("Processed-data manifest SHA-256 is missing")
+    if not dataset.get("source_version_pin") or not dataset.get("source_file_selection"):
+        raise PermissionError("Immutable source version and file selection are missing")
+    if not dataset.get("files_manifest_uri"):
+        raise PermissionError("Acquisition file manifest location is missing")
+    if not SHA256_RE.fullmatch(dataset.get("files_manifest_sha256") or ""):
+        raise PermissionError("Acquisition file manifest SHA-256 is missing or malformed")
+    if not SHA256_RE.fullmatch(dataset.get("ingestion_manifest_sha256") or ""):
+        raise PermissionError("Processed-data manifest SHA-256 is missing or malformed")
+    if not dataset.get("processing_audit_note"):
+        raise PermissionError("Processing and quality audit note is missing")
     if not dataset.get("training_approval_note"):
         raise PermissionError("Training approval note is missing")
     return dataset
 
 
 def require_approved_dataset(dataset_id, path=DEFAULT_REGISTRY):
-    dataset = find_dataset(dataset_id, path)
-    return validate_training_readiness(dataset)
+    return validate_training_readiness(find_dataset(dataset_id, path))
