@@ -1,4 +1,5 @@
 import bz2
+import hashlib
 import json
 import tempfile
 import unittest
@@ -199,6 +200,111 @@ class RawReaderTests(unittest.TestCase):
         ):
             with self.assertRaises(PermissionError):
                 read_dataset_main()
+
+    def test_reader_cli_accepts_approved_fixture_with_verified_manifest_for_uci_and_wikipedia(self):
+        tsv = self.root / "SMSSpamCollection"
+        tsv.write_text("ham\tSynthetic test message\n", encoding="utf-8")
+        tsv_bytes = tsv.read_bytes()
+        manifest_path = self.root / "sms-manifest.json"
+        manifest_path.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "dataset_id": "uci-sms-spam",
+                "source_version": SMS_METADATA["version"],
+                "source_file_selection": "SMSSpamCollection",
+                "files": [{
+                    "path": "SMSSpamCollection",
+                    "size_bytes": len(tsv_bytes),
+                    "sha256": hashlib.sha256(tsv_bytes).hexdigest(),
+                }],
+            }) + "\n",
+            encoding="utf-8",
+        )
+        approved_sms = {
+            "id": "uci-sms-spam",
+            "source_version_pin": SMS_METADATA["version"],
+            "source_file_selection": "SMSSpamCollection",
+            "source_url": SMS_METADATA["source_url"],
+            "terms_url": SMS_METADATA["terms_url"],
+            "license_id": SMS_METADATA["license_id"],
+            "files_manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+        }
+        out_sms = self.root / "sms.canonical.jsonl"
+        with patch("scripts.read_dataset.require_ingestion_authorized", return_value=approved_sms):
+            with patch(
+                "sys.argv",
+                [
+                    "read_dataset.py",
+                    "--dataset-id",
+                    "uci-sms-spam",
+                    "--input",
+                    str(tsv),
+                    "--manifest",
+                    str(manifest_path),
+                    "--output",
+                    str(out_sms),
+                ],
+            ):
+                read_dataset_main()
+        sms_rows = [json.loads(line) for line in out_sms.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(sms_rows), 1)
+        self.assertEqual(sms_rows[0]["labels"], {"class": "ham"})
+
+        xml_path = self.root / "hiwiki.xml"
+        xml_path.write_text(
+            "<mediawiki><page><title>भारत</title><ns>0</ns><id>1</id>"
+            "<revision><id>2</id><model>wikitext</model><text>'''भारत'''</text></revision>"
+            "</page></mediawiki>",
+            encoding="utf-8",
+        )
+        xml_bytes = xml_path.read_bytes()
+        wiki_manifest = self.root / "wiki-manifest.json"
+        wiki_manifest.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "dataset_id": "wikipedia-dumps",
+                "source_version": WIKI_METADATA["version"],
+                "source_file_selection": "hiwiki.xml",
+                "files": [{
+                    "path": "hiwiki.xml",
+                    "size_bytes": len(xml_bytes),
+                    "sha256": hashlib.sha256(xml_bytes).hexdigest(),
+                }],
+            }) + "\n",
+            encoding="utf-8",
+        )
+        approved_wiki = {
+            "id": "wikipedia-dumps",
+            "source_version_pin": WIKI_METADATA["version"],
+            "source_file_selection": "hiwiki.xml",
+            "source_url": WIKI_METADATA["source_url"],
+            "terms_url": WIKI_METADATA["terms_url"],
+            "license_id": WIKI_METADATA["license_id"],
+            "files_manifest_sha256": hashlib.sha256(wiki_manifest.read_bytes()).hexdigest(),
+        }
+        out_wiki = self.root / "hiwiki.canonical.jsonl"
+        with patch("scripts.read_dataset.require_ingestion_authorized", return_value=approved_wiki):
+            with patch(
+                "sys.argv",
+                [
+                    "read_dataset.py",
+                    "--dataset-id",
+                    "wikipedia-dumps",
+                    "--wiki-code",
+                    "hiwiki",
+                    "--input",
+                    str(xml_path),
+                    "--manifest",
+                    str(wiki_manifest),
+                    "--output",
+                    str(out_wiki),
+                ],
+            ):
+                read_dataset_main()
+        wiki_rows = [json.loads(line) for line in out_wiki.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(wiki_rows), 1)
+        self.assertEqual(wiki_rows[0]["source"]["text_state"], "raw_wikitext")
+        self.assertEqual(wiki_rows[0]["source"]["language"], "hi")
 
 
 if __name__ == "__main__":
