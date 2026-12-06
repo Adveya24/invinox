@@ -1,0 +1,93 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from data.registry import require_approved_dataset
+
+
+def valid_record():
+    return {
+        "id": "example",
+        "name": "Example dataset",
+        "status": "candidate",
+        "license_review_status": "cleared",
+        "license_review_note": "Rights checked against the publisher terms.",
+        "license_evidence_url": "https://example.org/licence",
+        "acquisition_status": "acquired",
+        "source_version_pin": "release-2026-01",
+        "files_manifest_uri": "gs://example/manifests/example.json",
+        "files_manifest_sha256": "a" * 64,
+        "ingestion_status": "ingested",
+        "ingestion_manifest_sha256": "b" * 64,
+        "training_status": "approved",
+        "training_approval_note": "User approved training use after audit."
+    }
+
+
+class DatasetRegistryGateTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.path = Path(self.temp_dir.name) / "registry.json"
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def write_record(self, record):
+        self.path.write_text(
+            json.dumps({"schema_version": 1, "datasets": [record]}),
+            encoding="utf-8"
+        )
+
+    def test_candidate_is_not_training_approved(self):
+        record = valid_record()
+        record["training_status"] = "not_approved"
+        self.write_record(record)
+        with self.assertRaises(PermissionError):
+            require_approved_dataset("example", self.path)
+
+    def test_missing_rights_clearance_blocks_training(self):
+        record = valid_record()
+        record["license_review_status"] = "pending"
+        self.write_record(record)
+        with self.assertRaises(PermissionError):
+            require_approved_dataset("example", self.path)
+
+    def test_missing_acquisition_blocks_training(self):
+        record = valid_record()
+        record["acquisition_status"] = "not_authorized"
+        self.write_record(record)
+        with self.assertRaises(PermissionError):
+            require_approved_dataset("example", self.path)
+
+    def test_missing_ingestion_blocks_training(self):
+        record = valid_record()
+        record["ingestion_status"] = "authorized"
+        self.write_record(record)
+        with self.assertRaises(PermissionError):
+            require_approved_dataset("example", self.path)
+
+    def test_missing_manifest_hash_blocks_training(self):
+        record = valid_record()
+        record["files_manifest_sha256"] = None
+        self.write_record(record)
+        with self.assertRaises(PermissionError):
+            require_approved_dataset("example", self.path)
+
+    def test_fully_approved_dataset_passes(self):
+        self.write_record(valid_record())
+        result = require_approved_dataset("example", self.path)
+        self.assertEqual(result["id"], "example")
+
+    def test_duplicate_ids_are_rejected(self):
+        record = valid_record()
+        self.path.write_text(
+            json.dumps({"schema_version": 1, "datasets": [record, record]}),
+            encoding="utf-8"
+        )
+        with self.assertRaises(ValueError):
+            require_approved_dataset("example", self.path)
+
+
+if __name__ == "__main__":
+    unittest.main()
