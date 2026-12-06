@@ -64,7 +64,7 @@ class AcquisitionManifestTests(unittest.TestCase):
             verify_manifest_for_input(self.manifest_path, self.source, self.dataset)
 
     def test_non_object_manifest_root_is_rejected(self):
-        self.manifest_path.write_text("[]\\n", encoding="utf-8")
+        self.manifest_path.write_text("[]\n", encoding="utf-8")
         self.dataset["files_manifest_sha256"] = hashlib.sha256(
             self.manifest_path.read_bytes()
         ).hexdigest()
@@ -99,7 +99,7 @@ class AcquisitionManifestTests(unittest.TestCase):
     def test_manifest_file_selection_must_match_registry(self):
         manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
         manifest["source_file_selection"] = "another-file.tsv"
-        self.manifest_path.write_text(json.dumps(manifest) + "\\n", encoding="utf-8")
+        self.manifest_path.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
         self.dataset["files_manifest_sha256"] = hashlib.sha256(
             self.manifest_path.read_bytes()
         ).hexdigest()
