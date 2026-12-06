@@ -27,7 +27,7 @@ For a classification example, `labels` must contain the source label, for exampl
 ## Implemented source readers
 
 - UCI SMS Spam: source-specific TSV reader; validates `ham`/`spam`, preserves the message body and emits classifier labels.
-- Wikimedia pages-articles XML: streaming reader for XML, XML.BZ2 and XML.GZ; latest revision only; main namespace and non-redirect pages by default; raw wikitext is retained rather than incorrectly treated as rendered prose.
+- Wikimedia pages-articles XML: streaming reader for XML, XML.BZ2 and XML.GZ; latest revision only; main namespace and non-redirect pages by default; raw wikitext is retained and explicitly tagged as not training-ready. The preparation engine rejects it until a later parser emits verified plain text.
 
 Both readers produce canonical JSONL. The ingestion CLI refuses to proceed unless the dataset has passed the existing registry ingestion gate and the local source file matches a SHA-256-pinned acquisition manifest.
 
