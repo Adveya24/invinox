@@ -3,7 +3,8 @@ import argparse
 import json
 from pathlib import Path
 
-from data.acquisition_manifest import verify_manifest_for_input\nfrom data.raw_readers import (
+from data.acquisition_manifest import verify_manifest_for_input
+from data.raw_readers import (
     iter_uci_sms_tsv,
     iter_wikipedia_xml,
     write_canonical_jsonl,
@@ -23,7 +24,8 @@ def main():
         required=True,
         choices=["uci-sms-spam", "wikipedia-dumps"],
     )
-    parser.add_argument("--input", required=True, help="Path to the already acquired local source file")\n    parser.add_argument("--manifest", required=True, help="Local copy of the approved acquisition manifest")
+    parser.add_argument("--input", required=True, help="Path to the already acquired local source file")
+    parser.add_argument("--manifest", required=True, help="Local copy of the approved acquisition manifest")
     parser.add_argument("--output", required=True, help="New canonical JSONL output path")
     parser.add_argument("--wiki-code", help="Required for Wikipedia, e.g. enwiki or hiwiki")
     parser.add_argument("--include-non-main-namespace", action="store_true")
@@ -36,6 +38,7 @@ def main():
     if not item.get("source_version_pin"):
         raise PermissionError("Dataset has no immutable source version pin")
 
+    verified_file = verify_manifest_for_input(args.manifest, args.input, item)
     metadata = {
         "version": item["source_version_pin"],
         "license_id": item["license_id"],
@@ -44,7 +47,12 @@ def main():
     }
 
     if args.dataset_id == "uci-sms-spam":
-        if args.wiki_code or args.include_non_main_namespace or args.include_redirects or args.max_pages:
+        if (
+            args.wiki_code
+            or args.include_non_main_namespace
+            or args.include_redirects
+            or args.max_pages is not None
+        ):
             parser.error("Wikipedia-only options cannot be used with uci-sms-spam")
         records = iter_uci_sms_tsv(args.input, metadata)
     else:
@@ -65,7 +73,8 @@ def main():
             {
                 "dataset_id": args.dataset_id,
                 "source_version": metadata["version"],
-                "records_written": count,\n                "verified_input": verified_file,
+                "records_written": count,
+                "verified_input": verified_file,
                 "output": str(Path(args.output)),
                 "network_access": False,
                 "approval_note": (
