@@ -10,7 +10,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from data.tokenized_shards import ShardBuilderConfig, build_tokenized_shards
-from scripts.train_invinox import PRETRAIN_CONFIRM_PHRASE, main as train_cli_main
+from scripts.train_invinox import PRETRAIN_CONFIRM_PHRASE, main as train_cli_main, run_preflight_checks
 from tokenizer.build import save_tokenizer_artifact, train_bpe
 from training.config import TrainingConfig
 from training.dataloader import ResumableDistributedSampler, build_dataloader
@@ -53,36 +53,66 @@ def _ddp_worker(rank: int, world_size: int, port: int, cfg_dict: dict, model_cfg
         dist.destroy_process_group()
 
 
-def _cuda_fsdp_worker(rank: int, world_size: int, port: int, cfg_dict: dict, model_cfg: dict, tok_sha: str, ckpt_dir_str: str):
+def _cuda_fsdp_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    cfg_dict: dict,
+    model_cfg: dict,
+    tok_sha: str,
+    full_ckpt_dir_str: str,
+    res_ckpt_dir_str: str,
+):
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group("gloo", rank=rank, world_size=world_size)
+    device_idx = rank % torch.cuda.device_count()
+    torch.cuda.set_device(device_idx)
+    device = torch.device("cuda", device_idx)
+    dist.init_process_group("nccl", rank=rank, world_size=world_size)
     try:
-        cfg = TrainingConfig(**{**cfg_dict, "checkpoint_dir": ckpt_dir_str, "max_steps": 2})
-        sum1 = run_pretraining_loop(
-            cfg,
+        assert dist.get_backend() == "nccl"
+        cfg_full = TrainingConfig(**{**cfg_dict, "checkpoint_dir": full_ckpt_dir_str, "max_steps": 2})
+        sum_full = run_pretraining_loop(
+            cfg_full,
             model_cfg,
             expected_tokenizer_sha256=tok_sha,
             rank=rank,
             world_size=world_size,
-            device=torch.device("cuda", 0),
+            device=device,
+            synthetic_test_mode=True,
+        )
+        dist.barrier()
+
+        cfg_res = TrainingConfig(**{**cfg_dict, "checkpoint_dir": res_ckpt_dir_str, "max_steps": 2})
+        sum1 = run_pretraining_loop(
+            cfg_res,
+            model_cfg,
+            expected_tokenizer_sha256=tok_sha,
+            rank=rank,
+            world_size=world_size,
+            device=device,
             stop_after_steps=1,
             synthetic_test_mode=True,
         )
         dist.barrier()
-        ckpt_step1 = str(Path(ckpt_dir_str) / "step_00000001")
+        ckpt_step1 = str(Path(res_ckpt_dir_str) / "step_00000001")
         sum2 = run_pretraining_loop(
-            cfg,
+            cfg_res,
             model_cfg,
             expected_tokenizer_sha256=tok_sha,
             resume_from=ckpt_step1,
             rank=rank,
             world_size=world_size,
-            device=torch.device("cuda", 0),
+            device=device,
             synthetic_test_mode=True,
         )
+        dist.barrier()
         assert sum1["steps_completed"] == 1
         assert sum2["steps_completed"] == 2
+        assert sum2["tokens_seen"] == sum_full["tokens_seen"]
+        # Verify step 2 loss & grad norm match uninterrupted CUDA FSDP run.
+        strip_tps = lambda rows: [{k: v for k, v in r.items() if k != "tokens_per_sec"} for r in rows]
+        assert strip_tps(sum2["history"]) == strip_tps(sum_full["history"][1:])
     finally:
         dist.destroy_process_group()
 
@@ -405,7 +435,7 @@ class TrainingSystemTests(unittest.TestCase):
                 synthetic_test_mode=True,
             )
 
-        # 3. Real 2-rank DDP save + load round-trip on CPU gloo, plus CUDA FSDP save + load round-trip.
+        # 3. Real 2-rank DDP save + load round-trip on CPU gloo.
         import socket
         sock = socket.socket()
         sock.bind(("127.0.0.1", 0))
@@ -426,25 +456,193 @@ class TrainingSystemTests(unittest.TestCase):
         )
         self.assertTrue((self.root / "ddp_ckpts" / "step_00000002" / "checkpoint_manifest.json").is_file())
 
-        if torch.cuda.is_available():
-            sock2 = socket.socket()
-            sock2.bind(("127.0.0.1", 0))
-            free_port2 = sock2.getsockname()[1]
-            sock2.close()
-            fsdp_cfg = TrainingConfig(**{
-                **base_cfg.__dict__,
-                "distributed_mode": "fsdp",
-                "mixed_precision": "fp16",
-                "world_size_target": 1,
-                "activation_checkpointing": False,
-            })
-            mp.spawn(
-                _cuda_fsdp_worker,
-                args=(1, free_port2, fsdp_cfg.__dict__, model_cfg, tok_meta["tokenizer_sha256"], str(self.root / "fsdp_ckpts")),
-                nprocs=1,
-                join=True,
+    def test_cuda_fsdp_checkpoint_save_and_restore(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA unavailable: CUDA FSDP checkpoint validation NOT RUN")
+
+        import socket
+        tok_dir, tok_meta, manifest_path, model_cfg = self._make_synthetic_setup()
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        free_port = sock.getsockname()[1]
+        sock.close()
+
+        fsdp_world = min(2, torch.cuda.device_count())
+        fsdp_cfg = TrainingConfig(
+            config_name="cuda-fsdp-test",
+            model_config_path="configs/invinox_tiny.json",
+            tokenizer_dir=str(tok_dir),
+            tokenizer_sha256=tok_meta["tokenizer_sha256"],
+            tokenized_manifest_path=str(manifest_path),
+            sequence_length=32,
+            micro_batch_size=2,
+            gradient_accumulation_steps=1,
+            world_size_target=fsdp_world,
+            optimizer="adamw",
+            learning_rate=1e-3,
+            min_learning_rate=1e-4,
+            weight_decay=0.01,
+            beta1=0.9,
+            beta2=0.95,
+            grad_clip=1.0,
+            warmup_steps=1,
+            scheduler="cosine",
+            mixed_precision="fp32",
+            distributed_mode="fsdp",
+            activation_checkpointing=False,
+            checkpoint_interval=1,
+            eval_interval=2,
+            log_interval=1,
+            seed=42,
+            target_token_budget=500,
+            max_steps=2,
+            checkpoint_dir=str(self.root / "fsdp_unused"),
+            cloud_bucket="gs://invinox-research-adveya24-2026",
+            cloud_region="ASIA-SOUTH1",
+            cloud_service_account="invinox-trainer@invinox.iam.gserviceaccount.com",
+            enabled=False,
+        )
+        full_dir = self.root / "fsdp_full"
+        res_dir = self.root / "fsdp_res"
+        mp.spawn(
+            _cuda_fsdp_worker,
+            args=(fsdp_world, free_port, fsdp_cfg.__dict__, model_cfg, tok_meta["tokenizer_sha256"], str(full_dir), str(res_dir)),
+            nprocs=fsdp_world,
+            join=True,
+        )
+
+        # Verify restored model weights AND optimizer state match uninterrupted CUDA FSDP run.
+        full_ckpt = verify_and_load_checkpoint(full_dir / "step_00000002", restore_rng=False)
+        res_ckpt = verify_and_load_checkpoint(res_dir / "step_00000002", restore_rng=False)
+        self.assertEqual(set(full_ckpt["model"].keys()), set(res_ckpt["model"].keys()))
+        for key in full_ckpt["model"]:
+            self.assertTrue(
+                torch.allclose(full_ckpt["model"][key], res_ckpt["model"][key], atol=1e-6),
+                f"CUDA FSDP model weight mismatch on {key}",
             )
-            self.assertTrue((self.root / "fsdp_ckpts" / "step_00000002" / "checkpoint_manifest.json").is_file())
+        opt_full_state = full_ckpt["optimizer"]["state"]
+        opt_res_state = res_ckpt["optimizer"]["state"]
+        self.assertGreater(len(opt_res_state), 0)
+        self.assertEqual(set(opt_full_state.keys()), set(opt_res_state.keys()))
+        for param_id in opt_full_state:
+            self.assertEqual(opt_full_state[param_id]["step"], opt_res_state[param_id]["step"])
+            self.assertTrue(
+                torch.allclose(opt_full_state[param_id]["exp_avg"], opt_res_state[param_id]["exp_avg"], atol=1e-6)
+            )
+            self.assertTrue(
+                torch.allclose(opt_full_state[param_id]["exp_avg_sq"], opt_res_state[param_id]["exp_avg_sq"], atol=1e-6)
+            )
+
+    def test_genuine_dry_run_preflight_checks(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        pilot_cfg = repo_root / "configs" / "training" / "invinox_3b_pilot.json"
+
+        # 1. Current repo dry-run MUST report BLOCKED with explicit blockers and never train.
+        blocked_report = run_preflight_checks(pilot_cfg, repo_root=repo_root)
+        self.assertEqual(blocked_report["status"], "BLOCKED")
+        self.assertFalse(blocked_report["training_executed"])
+        self.assertGreater(len(blocked_report["blockers"]), 0)
+
+        # 2. Valid synthetic setup -> READY.
+        tok_dir, tok_meta, manifest_path, model_cfg = self._make_synthetic_setup()
+        model_cfg_path = self.root / "tiny_model.json"
+        model_cfg_path.write_text(json.dumps(model_cfg), encoding="utf-8")
+
+        reg_path = self.root / "registry.json"
+        reg_path.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "datasets": [{
+                    "id": "fineweb-edu",
+                    "name": "FineWeb-Edu",
+                    "status": "candidate",
+                    "license_review_status": "cleared",
+                    "license_review_note": "Synthetic test clearance",
+                    "license_evidence_url": "https://example.invalid/license",
+                    "acquisition_status": "acquired",
+                    "download_status": "acquired",
+                    "source_version_pin": "synthetic-v1",
+                    "source_file_selection": "fw.parquet",
+                    "files_manifest_uri": "gs://example/fw.json",
+                    "files_manifest_sha256": "a" * 64,
+                    "ingestion_status": "ingested",
+                    "ingestion_manifest_sha256": "b" * 64,
+                    "processing_audit_note": "Synthetic audit",
+                    "training_status": "approved",
+                    "training_approval_note": "Synthetic approval",
+                }],
+            }),
+            encoding="utf-8",
+        )
+
+        valid_cfg = json.loads(pilot_cfg.read_text(encoding="utf-8"))
+        valid_cfg.update({
+            "enabled": True,
+            "approval_status": "approved",
+            "model_config_path": str(model_cfg_path),
+            "tokenizer_dir": str(tok_dir),
+            "tokenizer_sha256": tok_meta["tokenizer_sha256"],
+            "tokenized_manifest_path": str(manifest_path),
+            "sequence_length": 32,
+            "world_size_target": 1,
+            "distributed_mode": "none",
+            "mixed_precision": "fp32",
+        })
+        valid_cfg_path = self.root / "valid_train_cfg.json"
+        valid_cfg_path.write_text(json.dumps(valid_cfg), encoding="utf-8")
+
+        ready = run_preflight_checks(
+            valid_cfg_path,
+            repo_root=repo_root,
+            registry_path=reg_path,
+            detected_world_size=1,
+            cuda_available=False,
+            bf16_supported=False,
+        )
+        self.assertEqual(ready["status"], "READY", ready["blockers"])
+        self.assertFalse(ready["training_executed"])
+        self.assertEqual(ready["blockers"], [])
+
+        # 3. Missing tokenizer -> BLOCKED
+        missing_tok_cfg = dict(valid_cfg, tokenizer_dir=str(self.root / "missing_tok"))
+        missing_tok_path = self.root / "missing_tok_cfg.json"
+        missing_tok_path.write_text(json.dumps(missing_tok_cfg), encoding="utf-8")
+        r_missing_tok = run_preflight_checks(
+            missing_tok_path, repo_root=repo_root, registry_path=reg_path, detected_world_size=1
+        )
+        self.assertEqual(r_missing_tok["status"], "BLOCKED")
+        self.assertTrue(any("Tokenizer check failed" in b for b in r_missing_tok["blockers"]))
+
+        # 4. Mismatched tokenizer hash -> BLOCKED
+        bad_hash_cfg = dict(valid_cfg, tokenizer_sha256="0" * 64)
+        bad_hash_path = self.root / "bad_hash_cfg.json"
+        bad_hash_path.write_text(json.dumps(bad_hash_cfg), encoding="utf-8")
+        r_bad_hash = run_preflight_checks(
+            bad_hash_path, repo_root=repo_root, registry_path=reg_path, detected_world_size=1
+        )
+        self.assertEqual(r_bad_hash["status"], "BLOCKED")
+        self.assertTrue(any("Tokenizer check failed" in b for b in r_bad_hash["blockers"]))
+
+        # 5. Unapproved source dataset -> BLOCKED
+        r_unapproved = run_preflight_checks(
+            valid_cfg_path,
+            repo_root=repo_root,
+            registry_path=repo_root / "configs" / "dataset_registry.json",
+            detected_world_size=1,
+        )
+        self.assertEqual(r_unapproved["status"], "BLOCKED")
+        self.assertTrue(any("Registry approval check failed" in b for b in r_unapproved["blockers"]))
+
+        # 6. Corrupted shard -> BLOCKED
+        shard_file = manifest_path.parent / json.loads(manifest_path.read_text())["shards"][0]["path"]
+        with shard_file.open("r+b") as fh:
+            fh.seek(0)
+            fh.write(b"\xff\xff")
+        r_corrupt = run_preflight_checks(
+            valid_cfg_path, repo_root=repo_root, registry_path=reg_path, detected_world_size=1
+        )
+        self.assertEqual(r_corrupt["status"], "BLOCKED")
+        self.assertTrue(any("Tokenized manifest check failed" in b for b in r_corrupt["blockers"]))
 
     def test_train_cli_blocks_disabled_proposal_configs_and_supports_dry_run(self):
         repo_root = Path(__file__).resolve().parents[1]
