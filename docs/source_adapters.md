@@ -42,6 +42,7 @@ Manifest schema v1:
   "schema_version": 1,
   "dataset_id": "uci-sms-spam",
   "source_version": "immutable-release-or-revision",
+  "source_file_selection": "SMSSpamCollection",
   "files": [
     {
       "path": "SMSSpamCollection",
