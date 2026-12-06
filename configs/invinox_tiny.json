@@ -1,0 +1,19 @@
+{
+  "model_name": "Invinox-Tiny-Test",
+  "architecture": "decoder_only_transformer",
+  "vocab_size": 128,
+  "hidden_size": 64,
+  "num_layers": 2,
+  "num_attention_heads": 4,
+  "num_key_value_heads": 2,
+  "head_dim": 16,
+  "intermediate_size": 128,
+  "max_sequence_length": 32,
+  "rope_theta": 10000.0,
+  "rms_norm_eps": 0.00001,
+  "tie_word_embeddings": false,
+  "use_bias": false,
+  "activation": "swiglu",
+  "normalization": "rmsnorm",
+  "position_embedding": "rope"
+}
