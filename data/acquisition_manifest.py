@@ -68,6 +68,9 @@ def verify_manifest_for_input(
         raise PermissionError("Acquisition manifest dataset ID does not match registry")
     if manifest.get("source_version") != source_version:
         raise PermissionError("Acquisition manifest source version does not match registry")
+    selected_files = str(approved_dataset.get("source_file_selection") or "").strip()
+    if not selected_files or manifest.get("source_file_selection") != selected_files:
+        raise PermissionError("Acquisition manifest file selection does not match registry")
 
     files = manifest.get("files")
     if not isinstance(files, list) or not files:
