@@ -190,6 +190,8 @@ class RawReaderTests(unittest.TestCase):
                 "uci-sms-spam",
                 "--input",
                 str(self.root / "does-not-exist.tsv"),
+                "--manifest",
+                str(self.root / "does-not-exist-manifest.json"),
                 "--output",
                 str(self.root / "out.jsonl"),
             ],
