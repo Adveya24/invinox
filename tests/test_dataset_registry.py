@@ -15,11 +15,14 @@ def valid_record():
         "license_review_note": "Rights checked against the publisher terms.",
         "license_evidence_url": "https://example.org/licence",
         "acquisition_status": "acquired",
+        "download_status": "acquired",
         "source_version_pin": "release-2026-01",
+        "source_file_selection": "example.json",
         "files_manifest_uri": "gs://example/manifests/example.json",
         "files_manifest_sha256": "a" * 64,
         "ingestion_status": "ingested",
         "ingestion_manifest_sha256": "b" * 64,
+        "processing_audit_note": "Deduplication and split audit completed.",
         "training_status": "approved",
         "training_approval_note": "User approved training use after audit."
     }
