@@ -90,6 +90,8 @@ def _validate_canonical_record(record: Any, dataset_id: str, purpose: str) -> tu
         return None, "missing_source_metadata"
     if source.get("dataset_id") != dataset_id:
         return None, "source_dataset_id_mismatch"
+    if source.get("text_state") == "raw_wikitext":
+        return None, "source_text_not_training_ready"
 
     try:
         labels = _canonical_labels(record.get("labels"), purpose)
