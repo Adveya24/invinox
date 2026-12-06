@@ -82,6 +82,20 @@ class PreparationTests(unittest.TestCase):
                 source_version="release-1",
             )
 
+    def test_raw_wikitext_cannot_enter_pretraining_before_rendering(self):
+        item = record(
+            "wikipedia-dumps",
+            "This is a sufficiently long placeholder for a raw wikitext reader test.",
+        )
+        item["source"]["text_state"] = "raw_wikitext"
+        self.write_records([item])
+        result = prepare_normalized_jsonl(
+            self.input, self.output, "wikipedia-dumps", "pretraining",
+            source_version="release-1",
+        )
+        self.assertEqual(result["accepted_unique"], 0)
+        self.assertEqual(result["rejection_reasons"]["source_text_not_training_ready"], 1)
+
     def test_classifier_dataset_cannot_be_used_for_pretraining(self):
         self.write_records([record("uci-sms-spam", "spam text")])
         with self.assertRaises(PermissionError):
