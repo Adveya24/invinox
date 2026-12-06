@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from functools import partial
+import hashlib
 import json
 import math
 import os
@@ -30,6 +31,7 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     checkpoint_wrapper,
 )
 from torch.distributed.fsdp import (
+    FullOptimStateDictConfig,
     FullStateDictConfig,
     FullyShardedDataParallel as FSDP,
     MixedPrecision,
@@ -39,6 +41,8 @@ from torch.distributed.fsdp import (
 from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
 from torch.nn.parallel import DistributedDataParallel as DDP
 
+from data.registry import DEFAULT_REGISTRY, require_approved_dataset
+from data.tokenized_shards import verify_tokenized_manifest
 from model.transformer import InvinoxForCausalLM, TransformerBlock
 from training.config import TrainingConfig
 from training.dataloader import build_dataloader
@@ -77,7 +81,8 @@ def _extract_model_and_optimizer_state(
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     if distributed_mode == "fsdp":
         save_policy = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
-        with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, save_policy):
+        optim_policy = FullOptimStateDictConfig(offload_to_cpu=True, rank0_only=True)
+        with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, save_policy, optim_policy):
             model_state = model.state_dict()
             optim_state = FSDP.optim_state_dict(model, optimizer)
         return model_state, optim_state
@@ -92,8 +97,9 @@ def _load_model_and_optimizer_state(
     distributed_mode: str,
 ) -> None:
     if distributed_mode == "fsdp":
-        load_policy = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
-        with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, load_policy):
+        load_policy = FullStateDictConfig(offload_to_cpu=True, rank0_only=False)
+        optim_policy = FullOptimStateDictConfig(offload_to_cpu=True, rank0_only=False)
+        with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, load_policy, optim_policy):
             model.load_state_dict(payload["model"])
             sharded_opt = FSDP.optim_state_dict_to_load(model, optimizer, payload["optimizer"])
             optimizer.load_state_dict(sharded_opt)
@@ -101,6 +107,12 @@ def _load_model_and_optimizer_state(
     raw_model = model.module if isinstance(model, DDP) else model
     raw_model.load_state_dict(payload["model"])
     optimizer.load_state_dict(payload["optimizer"])
+
+
+def compute_model_config_hash(model_cfg: dict[str, Any]) -> str:
+    return hashlib.sha256(
+        json.dumps(model_cfg, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
 
 @torch.no_grad()
@@ -165,15 +177,39 @@ def run_pretraining_loop(
     world_size: int = 1,
     device: torch.device | None = None,
     num_workers: int = 0,
+    registry_path: str | Path = DEFAULT_REGISTRY,
+    max_consecutive_overflows: int = 20,
+    stop_after_steps: int | None = None,
     synthetic_test_mode: bool = False,
 ) -> dict[str, Any]:
     """Execute the Invinox causal-LM training loop.
 
     Unless ``synthetic_test_mode=True`` (reserved strictly for automated tiny-model
-    tests), ``train_cfg.enabled`` must be ``True``.
+    tests), ``train_cfg.enabled`` must be ``True``, ``world_size`` must match
+    ``train_cfg.world_size_target``, native precision hardware must exist, and
+    every dataset in the tokenized manifest must be training-approved.
     """
-    if not synthetic_test_mode and (not train_cfg.enabled or train_cfg.approval_status != "approved"):
-        raise PermissionError("Refusing to run pretraining loop on disabled/unapproved TrainingConfig")
+    if not synthetic_test_mode:
+        if not train_cfg.enabled or train_cfg.approval_status != "approved":
+            raise PermissionError("Refusing to run pretraining loop on disabled/unapproved TrainingConfig")
+        if world_size != train_cfg.world_size_target:
+            raise RuntimeError(
+                f"Detected world_size={world_size} does not match configured "
+                f"world_size_target={train_cfg.world_size_target}; refusing launch."
+            )
+        if not expected_tokenizer_sha256:
+            raise ValueError("Production pretraining requires an explicit pinned expected_tokenizer_sha256")
+        manifest = verify_tokenized_manifest(
+            train_cfg.tokenized_manifest_path,
+            expected_tokenizer_sha256=expected_tokenizer_sha256,
+            expected_sequence_length=train_cfg.sequence_length,
+            expected_vocab_size=int(model_cfg["vocab_size"]),
+        )
+        source_ids = manifest.get("source_dataset_ids") or []
+        if not source_ids:
+            raise PermissionError("Tokenized manifest lists no approved source_dataset_ids")
+        for ds_id in source_ids:
+            require_approved_dataset(ds_id, path=registry_path)
 
     torch.manual_seed(train_cfg.seed + rank)
     if torch.cuda.is_available():
@@ -187,16 +223,26 @@ def run_pretraining_loop(
         else:
             device = torch.device("cpu")
 
-    if train_cfg.mixed_precision == "bf16" and device.type == "cuda":
-        if not torch.cuda.is_bf16_supported(including_emulation=False):
-            raise RuntimeError("Config requested bf16, but current CUDA device does not support native BF16")
-        autocast_dtype: torch.dtype | None = torch.bfloat16
-    elif train_cfg.mixed_precision == "fp16" and device.type == "cuda":
-        autocast_dtype = torch.float16
+    if train_cfg.mixed_precision == "bf16":
+        if device.type != "cuda":
+            if not synthetic_test_mode:
+                raise RuntimeError("Config requested bf16, but no CUDA device is active")
+            autocast_dtype: torch.dtype | None = None
+        else:
+            if not torch.cuda.is_bf16_supported(including_emulation=False):
+                raise RuntimeError("Config requested bf16, but current CUDA device does not support native BF16")
+            autocast_dtype = torch.bfloat16
+    elif train_cfg.mixed_precision == "fp16":
+        if device.type != "cuda":
+            if not synthetic_test_mode:
+                raise RuntimeError("Config requested fp16, but no CUDA device is active")
+            autocast_dtype = None
+        else:
+            autocast_dtype = torch.float16
     elif train_cfg.mixed_precision == "fp32":
         autocast_dtype = None
     else:
-        autocast_dtype = torch.bfloat16 if train_cfg.mixed_precision == "bf16" and device.type == "cpu" else None
+        raise ValueError(f"Unsupported mixed_precision {train_cfg.mixed_precision!r}")
 
     use_grad_scaler = device.type == "cuda" and autocast_dtype == torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler)
@@ -210,6 +256,8 @@ def run_pretraining_loop(
             raise RuntimeError("distributed_mode='ddp' requires torch.distributed to be initialized")
         model = DDP(model, device_ids=[device.index] if device.type == "cuda" else None)
     elif train_cfg.distributed_mode == "fsdp":
+        if device.type != "cuda":
+            raise RuntimeError("FSDP requires CUDA devices; use distributed_mode='ddp' or 'none' on CPU")
         if not (dist.is_available() and dist.is_initialized()):
             raise RuntimeError("distributed_mode='fsdp' requires torch.distributed to be initialized")
         auto_wrap = partial(transformer_auto_wrap_policy, transformer_layer_cls={TransformerBlock})
@@ -270,24 +318,53 @@ def run_pretraining_loop(
         verify_hashes=verify_shard_hashes,
     )
 
+    model_cfg_hash = compute_model_config_hash(model_cfg)
     start_step = 0
     tokens_seen = 0
     overflow_count = 0
+    consecutive_overflows = 0
     epoch = 0
+
     if resume_from is not None:
         payload = verify_and_load_checkpoint(resume_from, map_location="cpu", restore_rng=True)
+        tmeta = payload["trainer_meta"]
+        tstate = tmeta.get("trainer_state") or {}
+
+        ckpt_model_hash = tstate.get("model_config_hash")
+        if ckpt_model_hash and ckpt_model_hash != model_cfg_hash:
+            raise ValueError(
+                f"Checkpoint model_config_hash mismatch: {ckpt_model_hash} != {model_cfg_hash}"
+            )
+        ckpt_tok_sha = tstate.get("tokenizer_sha256")
+        if expected_tokenizer_sha256 and ckpt_tok_sha and ckpt_tok_sha != expected_tokenizer_sha256:
+            raise ValueError(
+                f"Checkpoint tokenizer_sha256 mismatch: {ckpt_tok_sha} != {expected_tokenizer_sha256}"
+            )
+        ckpt_seq_len = tstate.get("sequence_length")
+        if ckpt_seq_len is not None and int(ckpt_seq_len) != train_cfg.sequence_length:
+            raise ValueError(
+                f"Checkpoint sequence_length mismatch: {ckpt_seq_len} != {train_cfg.sequence_length}"
+            )
+
         _load_model_and_optimizer_state(model, optimizer, payload, train_cfg.distributed_mode)
         if payload["scheduler"] is not None:
             scheduler.load_state_dict(payload["scheduler"])
         if payload["scaler"] is not None and use_grad_scaler:
             scaler.load_state_dict(payload["scaler"])
+
         start_step = int(payload["step"])
-        tstate = payload["trainer_meta"].get("trainer_state") or {}
         tokens_seen = int(tstate.get("tokens_seen", 0))
         overflow_count = int(tstate.get("overflow_count", 0))
         epoch = int(tstate.get("epoch", 0))
         if "sampler_state" in tstate:
             train_sampler.load_state_dict(tstate["sampler_state"])
+            epoch = train_sampler.epoch
+        # Do NOT call train_sampler.set_epoch(epoch) after load_state_dict; that would zero sample_offset!
+    else:
+        train_sampler.set_epoch(epoch)
+
+    samples_consumed_in_epoch = train_sampler.sample_offset
+    data_iter = iter(train_loader)
 
     interrupted = {"flag": False}
     prev_sigterm = signal.getsignal(signal.SIGTERM)
@@ -308,16 +385,17 @@ def run_pretraining_loop(
     latest_val: dict[str, float] | None = None
     last_ckpt_path: Path | None = None
 
-    train_sampler.set_epoch(epoch)
-    data_iter = iter(train_loader)
-    samples_consumed_in_epoch = train_sampler.sample_offset
-
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
 
+    end_step = (
+        min(train_cfg.max_steps, start_step + stop_after_steps)
+        if stop_after_steps is not None
+        else train_cfg.max_steps
+    )
     model.train()
     try:
-        for step in range(start_step, train_cfg.max_steps):
+        for step in range(start_step, end_step):
             if interrupted["flag"]:
                 break
             t0 = time.perf_counter()
@@ -387,9 +465,16 @@ def run_pretraining_loop(
                 scaler.update()
                 if scaler.get_scale() < prev_scale:
                     overflow_count += 1
+                    consecutive_overflows += 1
+                    if consecutive_overflows > max_consecutive_overflows:
+                        raise RuntimeError(
+                            f"Exceeded {max_consecutive_overflows} consecutive FP16 gradient overflows at step {step + 1}"
+                        )
                 else:
+                    consecutive_overflows = 0
                     scheduler.step()
             else:
+                consecutive_overflows = 0
                 optimizer.step()
                 scheduler.step()
 
@@ -409,7 +494,7 @@ def run_pretraining_loop(
                 "overflow_count": overflow_count,
             }
 
-            if next_step % train_cfg.eval_interval == 0 or next_step == train_cfg.max_steps:
+            if next_step % train_cfg.eval_interval == 0 or next_step == end_step:
                 latest_val = evaluate_validation_loss(
                     model,
                     val_loader,
@@ -422,7 +507,7 @@ def run_pretraining_loop(
 
             if (
                 next_step % train_cfg.checkpoint_interval == 0
-                or next_step == train_cfg.max_steps
+                or next_step == end_step
                 or interrupted["flag"]
             ):
                 m_state, o_state = _extract_model_and_optimizer_state(model, optimizer, train_cfg.distributed_mode)
@@ -439,6 +524,9 @@ def run_pretraining_loop(
                             "epoch": epoch,
                             "tokens_seen": tokens_seen,
                             "overflow_count": overflow_count,
+                            "model_config_hash": model_cfg_hash,
+                            "tokenizer_sha256": expected_tokenizer_sha256,
+                            "sequence_length": train_cfg.sequence_length,
                             "sampler_state": train_sampler.state_dict(),
                             "interrupted": interrupted["flag"],
                         },
@@ -457,7 +545,7 @@ def run_pretraining_loop(
                 if dist.is_available() and dist.is_initialized():
                     dist.barrier()
 
-            if next_step % train_cfg.log_interval == 0 or next_step == train_cfg.max_steps:
+            if next_step % train_cfg.log_interval == 0 or next_step == end_step:
                 history.append(record)
     finally:
         try:

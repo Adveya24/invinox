@@ -65,6 +65,16 @@ def main():
         raise PermissionError(
             f"Pretraining launch blocked: pass --confirm-pretraining {PRETRAIN_CONFIRM_PHRASE!r}"
         )
+    if not cfg.tokenizer_sha256:
+        raise ValueError("Production training config must pin a non-empty tokenizer_sha256")
+
+    rank = int(os.environ.get("RANK", "0"))
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size != cfg.world_size_target:
+        raise RuntimeError(
+            f"Detected world_size={world_size} does not match configured "
+            f"world_size_target={cfg.world_size_target}; refusing launch."
+        )
 
     # Verify tokenizer + tokenized shards + registry approval of every source dataset.
     _, tok_meta = verify_tokenizer_artifact(
@@ -92,8 +102,6 @@ def main():
             confirm_phrase=args.confirm_cloud_upload,
         )
 
-    rank = int(os.environ.get("RANK", "0"))
-    world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if cfg.distributed_mode in {"ddp", "fsdp"} and world_size > 1 and not dist.is_initialized():
         backend = "nccl" if torch.cuda.is_available() else "gloo"
         dist.init_process_group(backend=backend)

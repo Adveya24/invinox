@@ -155,8 +155,22 @@ class ResumableDistributedSampler(Sampler[int]):
         }
 
     def load_state_dict(self, state: dict[str, int]) -> None:
-        self.epoch = int(state["epoch"])
-        self.sample_offset = int(state["sample_offset"])
+        saved_world = state.get("world_size")
+        if saved_world is not None and int(saved_world) != self.world_size:
+            raise ValueError(
+                f"Sampler world_size mismatch: checkpoint has {saved_world}, current run has {self.world_size}"
+            )
+        saved_seed = state.get("seed")
+        if saved_seed is not None and int(saved_seed) != self.seed:
+            raise ValueError(
+                f"Sampler seed mismatch: checkpoint has {saved_seed}, current run has {self.seed}"
+            )
+        epoch = int(state["epoch"])
+        offset = int(state["sample_offset"])
+        if epoch < 0 or offset < 0:
+            raise ValueError("Sampler epoch and sample_offset must be non-negative")
+        self.epoch = epoch
+        self.sample_offset = offset
 
     def _ordered_indices_for_rank(self) -> list[int]:
         if self.shuffle:

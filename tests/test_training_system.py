@@ -1,16 +1,90 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from data.tokenized_shards import ShardBuilderConfig, build_tokenized_shards
-from scripts.train_invinox import main as train_cli_main
+from scripts.train_invinox import PRETRAIN_CONFIRM_PHRASE, main as train_cli_main
 from tokenizer.build import save_tokenizer_artifact, train_bpe
 from training.config import TrainingConfig
+from training.dataloader import ResumableDistributedSampler, build_dataloader
+from training.storage import verify_and_load_checkpoint
 from training.trainer import run_pretraining_loop
+
+
+def _ddp_worker(rank: int, world_size: int, port: int, cfg_dict: dict, model_cfg: dict, tok_sha: str, ckpt_dir_str: str):
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group("gloo", rank=rank, world_size=world_size)
+    try:
+        cfg = TrainingConfig(**{**cfg_dict, "checkpoint_dir": ckpt_dir_str, "max_steps": 2})
+        sum1 = run_pretraining_loop(
+            cfg,
+            model_cfg,
+            expected_tokenizer_sha256=tok_sha,
+            rank=rank,
+            world_size=world_size,
+            device=torch.device("cpu"),
+            stop_after_steps=1,
+            synthetic_test_mode=True,
+        )
+        dist.barrier()
+        ckpt_step1 = str(Path(ckpt_dir_str) / "step_00000001")
+        sum2 = run_pretraining_loop(
+            cfg,
+            model_cfg,
+            expected_tokenizer_sha256=tok_sha,
+            resume_from=ckpt_step1,
+            rank=rank,
+            world_size=world_size,
+            device=torch.device("cpu"),
+            synthetic_test_mode=True,
+        )
+        assert sum1["steps_completed"] == 1
+        assert sum2["steps_completed"] == 2
+        assert sum2["tokens_seen"] > sum1["tokens_seen"]
+    finally:
+        dist.destroy_process_group()
+
+
+def _cuda_fsdp_worker(rank: int, world_size: int, port: int, cfg_dict: dict, model_cfg: dict, tok_sha: str, ckpt_dir_str: str):
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group("gloo", rank=rank, world_size=world_size)
+    try:
+        cfg = TrainingConfig(**{**cfg_dict, "checkpoint_dir": ckpt_dir_str, "max_steps": 2})
+        sum1 = run_pretraining_loop(
+            cfg,
+            model_cfg,
+            expected_tokenizer_sha256=tok_sha,
+            rank=rank,
+            world_size=world_size,
+            device=torch.device("cuda", 0),
+            stop_after_steps=1,
+            synthetic_test_mode=True,
+        )
+        dist.barrier()
+        ckpt_step1 = str(Path(ckpt_dir_str) / "step_00000001")
+        sum2 = run_pretraining_loop(
+            cfg,
+            model_cfg,
+            expected_tokenizer_sha256=tok_sha,
+            resume_from=ckpt_step1,
+            rank=rank,
+            world_size=world_size,
+            device=torch.device("cuda", 0),
+            synthetic_test_mode=True,
+        )
+        assert sum1["steps_completed"] == 1
+        assert sum2["steps_completed"] == 2
+    finally:
+        dist.destroy_process_group()
 
 
 class TrainingSystemTests(unittest.TestCase):
@@ -117,27 +191,260 @@ class TrainingSystemTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             run_pretraining_loop(cfg_part1, model_cfg, synthetic_test_mode=False)
 
-        sum1 = run_pretraining_loop(
-            cfg_part1,
+        # Uninterrupted 4-step baseline on CPU for exact deterministic comparison against resumed run.
+        ckpt_full = self.root / "ckpts_full"
+        cfg_full = TrainingConfig(**{
+            **cfg_part1.__dict__,
+            "mixed_precision": "fp32",
+            "max_steps": 4,
+            "checkpoint_interval": 2,
+            "checkpoint_dir": str(ckpt_full),
+        })
+        sum_full = run_pretraining_loop(
+            cfg_full,
             model_cfg,
             expected_tokenizer_sha256=tok_meta["tokenizer_sha256"],
+            device=torch.device("cpu"),
+            synthetic_test_mode=True,
+        )
+
+        # Two-part resumed run (2 steps -> resume -> 4 steps) with identical max_steps=4 schedule!
+        ckpt_resumed = self.root / "ckpts_resumed"
+        cfg_r = TrainingConfig(**{
+            **cfg_part1.__dict__,
+            "mixed_precision": "fp32",
+            "max_steps": 4,
+            "checkpoint_interval": 2,
+            "checkpoint_dir": str(ckpt_resumed),
+        })
+        sum1 = run_pretraining_loop(
+            cfg_r,
+            model_cfg,
+            expected_tokenizer_sha256=tok_meta["tokenizer_sha256"],
+            device=torch.device("cpu"),
+            stop_after_steps=2,
             synthetic_test_mode=True,
         )
         self.assertEqual(sum1["steps_completed"], 2)
         self.assertIsNotNone(sum1["last_checkpoint"])
-        self.assertGreater(sum1["tokens_seen"], 0)
 
-        # Resume to step 4.
-        cfg_part2 = TrainingConfig(**{**cfg_part1.__dict__, "max_steps": 4})
         sum2 = run_pretraining_loop(
-            cfg_part2,
+            cfg_r,
             model_cfg,
             expected_tokenizer_sha256=tok_meta["tokenizer_sha256"],
             resume_from=sum1["last_checkpoint"],
+            device=torch.device("cpu"),
             synthetic_test_mode=True,
         )
         self.assertEqual(sum2["steps_completed"], 4)
-        self.assertGreater(sum2["tokens_seen"], sum1["tokens_seen"])
+        self.assertEqual(sum2["tokens_seen"], sum_full["tokens_seen"])
+        # Losses at steps 3 and 4 MUST match the uninterrupted run (proving no replayed samples + RNG parity).
+        strip_tps = lambda rows: [{k: v for k, v in r.items() if k != "tokens_per_sec"} for r in rows]
+        self.assertEqual(strip_tps(sum2["history"]), strip_tps(sum_full["history"][2:]))
+
+        full_ckpt = verify_and_load_checkpoint(ckpt_full / "step_00000004", restore_rng=False)
+        resumed_ckpt = verify_and_load_checkpoint(ckpt_resumed / "step_00000004", restore_rng=False)
+        for k in full_ckpt["model"]:
+            self.assertTrue(
+                torch.allclose(full_ckpt["model"][k], resumed_ckpt["model"][k], atol=1e-6),
+                f"Weight mismatch on {k} after checkpoint resume",
+            )
+
+    def test_sampler_epoch_rollover_and_distributed_rank_resume(self):
+        tok_dir, tok_meta, manifest_path, model_cfg = self._make_synthetic_setup()
+
+        # Distributed rank 0 and rank 1 save and restore at their exact disjoint positions.
+        for rank in (0, 1):
+            loader_a, sampler_a, ds = build_dataloader(
+                manifest_path,
+                "train",
+                model_config=model_cfg,
+                batch_size=2,
+                expected_tokenizer_sha256=tok_meta["tokenizer_sha256"],
+                seed=99,
+                rank=rank,
+                world_size=2,
+            )
+            it_a = iter(loader_a)
+            b0 = next(it_a)
+            sampler_a.sample_offset = 2  # 1 batch of 2 samples consumed
+            saved_state = sampler_a.state_dict()
+            b1_expected = next(it_a)
+
+            loader_b, sampler_b, _ = build_dataloader(
+                manifest_path,
+                "train",
+                model_config=model_cfg,
+                batch_size=2,
+                expected_tokenizer_sha256=tok_meta["tokenizer_sha256"],
+                seed=99,
+                rank=rank,
+                world_size=2,
+            )
+            sampler_b.load_state_dict(saved_state)
+            b1_actual = next(iter(loader_b))
+            self.assertTrue(torch.equal(b1_actual["input_ids"], b1_expected["input_ids"]))
+            self.assertFalse(torch.equal(b1_actual["input_ids"], b0["input_ids"]))
+
+            # Epoch transition resets sample_offset cleanly to 0.
+            sampler_b.set_epoch(1)
+            self.assertEqual(sampler_b.epoch, 1)
+            self.assertEqual(sampler_b.sample_offset, 0)
+            self.assertGreater(len(ds), 0)
+
+        # World size mismatch on sampler restore fails closed.
+        s_bad = ResumableDistributedSampler(10, seed=99, rank=0, world_size=4)
+        with self.assertRaisesRegex(ValueError, "world_size mismatch"):
+            s_bad.load_state_dict({"epoch": 0, "sample_offset": 2, "world_size": 2, "seed": 99})
+
+    def test_trainer_safety_topology_precision_resume_and_fsdp_multirank(self):
+        tok_dir, tok_meta, manifest_path, model_cfg = self._make_synthetic_setup()
+
+        # 1. Production mode rejects unapproved dataset in manifest.
+        approved_cfg = TrainingConfig(
+            config_name="prod-gate-test",
+            model_config_path="configs/invinox_tiny.json",
+            tokenizer_dir=str(tok_dir),
+            tokenizer_sha256=tok_meta["tokenizer_sha256"],
+            tokenized_manifest_path=str(manifest_path),
+            sequence_length=32,
+            micro_batch_size=2,
+            gradient_accumulation_steps=1,
+            world_size_target=8,
+            optimizer="adamw",
+            learning_rate=1e-3,
+            min_learning_rate=1e-4,
+            weight_decay=0.01,
+            beta1=0.9,
+            beta2=0.95,
+            grad_clip=1.0,
+            warmup_steps=1,
+            scheduler="cosine",
+            mixed_precision="bf16",
+            distributed_mode="none",
+            activation_checkpointing=False,
+            checkpoint_interval=1,
+            eval_interval=1,
+            log_interval=1,
+            seed=42,
+            target_token_budget=100,
+            max_steps=1,
+            checkpoint_dir=str(self.root / "prod_ckpts"),
+            cloud_bucket="gs://invinox-research-adveya24-2026",
+            cloud_region="ASIA-SOUTH1",
+            cloud_service_account="invinox-trainer@invinox.iam.gserviceaccount.com",
+            enabled=True,
+            approval_status="approved",
+        )
+        # Topology mismatch (world_size=1 vs world_size_target=8) fails closed!
+        with self.assertRaisesRegex(RuntimeError, "world_size_target=8"):
+            run_pretraining_loop(
+                approved_cfg,
+                model_cfg,
+                expected_tokenizer_sha256=tok_meta["tokenizer_sha256"],
+                world_size=1,
+                synthetic_test_mode=False,
+            )
+
+        # Unapproved dataset in manifest fails closed even when world_size matches!
+        cfg_1gpu = TrainingConfig(**{**approved_cfg.__dict__, "world_size_target": 1})
+        with self.assertRaises(PermissionError):
+            run_pretraining_loop(
+                cfg_1gpu,
+                model_cfg,
+                expected_tokenizer_sha256=tok_meta["tokenizer_sha256"],
+                world_size=1,
+                synthetic_test_mode=False,
+            )
+
+        # Native BF16 requested on CPU fails closed when approved registry mocked.
+        with patch("training.trainer.require_approved_dataset", return_value={"id": "fineweb-edu"}):
+            with self.assertRaisesRegex(RuntimeError, "no CUDA device"):
+                run_pretraining_loop(
+                    cfg_1gpu,
+                    model_cfg,
+                    expected_tokenizer_sha256=tok_meta["tokenizer_sha256"],
+                    device=torch.device("cpu"),
+                    world_size=1,
+                    synthetic_test_mode=False,
+                )
+
+        # 2. Resume checkpoint config mismatches fail closed.
+        base_cfg = TrainingConfig(**{
+            **cfg_1gpu.__dict__,
+            "mixed_precision": "fp32",
+            "checkpoint_dir": str(self.root / "mismatch_ckpts"),
+            "enabled": False,
+        })
+        s = run_pretraining_loop(
+            base_cfg,
+            model_cfg,
+            expected_tokenizer_sha256=tok_meta["tokenizer_sha256"],
+            device=torch.device("cpu"),
+            synthetic_test_mode=True,
+        )
+        # Tokenizer SHA mismatch
+        with self.assertRaisesRegex(ValueError, "tokenizer_sha256 mismatch|Tokenized manifest tokenizer_sha256 mismatch"):
+            run_pretraining_loop(
+                TrainingConfig(**{**base_cfg.__dict__, "max_steps": 2}),
+                model_cfg,
+                expected_tokenizer_sha256="f" * 64,
+                resume_from=s["last_checkpoint"],
+                device=torch.device("cpu"),
+                synthetic_test_mode=True,
+            )
+        # Model config hash mismatch (changed hidden_size)
+        bad_model_cfg = {**model_cfg, "hidden_size": 128, "head_dim": 32}
+        with self.assertRaisesRegex(ValueError, "model_config_hash mismatch"):
+            run_pretraining_loop(
+                TrainingConfig(**{**base_cfg.__dict__, "max_steps": 2}),
+                bad_model_cfg,
+                expected_tokenizer_sha256=tok_meta["tokenizer_sha256"],
+                resume_from=s["last_checkpoint"],
+                device=torch.device("cpu"),
+                synthetic_test_mode=True,
+            )
+
+        # 3. Real 2-rank DDP save + load round-trip on CPU gloo, plus CUDA FSDP save + load round-trip.
+        import socket
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        free_port = sock.getsockname()[1]
+        sock.close()
+
+        ddp_cfg = TrainingConfig(**{
+            **base_cfg.__dict__,
+            "distributed_mode": "ddp",
+            "world_size_target": 2,
+            "activation_checkpointing": False,
+        })
+        mp.spawn(
+            _ddp_worker,
+            args=(2, free_port, ddp_cfg.__dict__, model_cfg, tok_meta["tokenizer_sha256"], str(self.root / "ddp_ckpts")),
+            nprocs=2,
+            join=True,
+        )
+        self.assertTrue((self.root / "ddp_ckpts" / "step_00000002" / "checkpoint_manifest.json").is_file())
+
+        if torch.cuda.is_available():
+            sock2 = socket.socket()
+            sock2.bind(("127.0.0.1", 0))
+            free_port2 = sock2.getsockname()[1]
+            sock2.close()
+            fsdp_cfg = TrainingConfig(**{
+                **base_cfg.__dict__,
+                "distributed_mode": "fsdp",
+                "mixed_precision": "fp16",
+                "world_size_target": 1,
+                "activation_checkpointing": False,
+            })
+            mp.spawn(
+                _cuda_fsdp_worker,
+                args=(1, free_port2, fsdp_cfg.__dict__, model_cfg, tok_meta["tokenizer_sha256"], str(self.root / "fsdp_ckpts")),
+                nprocs=1,
+                join=True,
+            )
+            self.assertTrue((self.root / "fsdp_ckpts" / "step_00000002" / "checkpoint_manifest.json").is_file())
 
     def test_train_cli_blocks_disabled_proposal_configs_and_supports_dry_run(self):
         repo_root = Path(__file__).resolve().parents[1]
@@ -149,6 +456,25 @@ class TrainingSystemTests(unittest.TestCase):
 
         with patch("sys.argv", ["train_invinox.py", "--config", str(pilot_cfg), "--dry-run"]):
             train_cli_main()
+
+        # Even if an enabled config is mocked, missing GCS confirmation fails closed.
+        enabled_cfg = self.root / "enabled.json"
+        raw = json.loads(pilot_cfg.read_text(encoding="utf-8"))
+        raw["enabled"] = True
+        raw["approval_status"] = "approved"
+        raw["tokenizer_sha256"] = "a" * 64
+        raw["world_size_target"] = 1
+        raw["model_config_path"] = str(repo_root / "configs" / "invinox_3b.json")
+        enabled_cfg.write_text(json.dumps(raw), encoding="utf-8")
+        with patch("sys.argv", [
+            "train_invinox.py",
+            "--config", str(enabled_cfg),
+            "--confirm-pretraining", PRETRAIN_CONFIRM_PHRASE,
+            "--allow-cloud-upload",
+            "--confirm-cloud-upload", "WRONG",
+        ]):
+            with self.assertRaises((FileNotFoundError, PermissionError, ValueError)):
+                train_cli_main()
 
 
 if __name__ == "__main__":
