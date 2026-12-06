@@ -16,6 +16,7 @@ class AcquisitionManifestTests(unittest.TestCase):
         self.dataset = {
             "id": "uci-sms-spam",
             "source_version_pin": "uci-release-v1",
+            "source_file_selection": "SMSSpamCollection",
             "files_manifest_sha256": "",
         }
         source_hash = hashlib.sha256(self.source.read_bytes()).hexdigest()
@@ -23,6 +24,7 @@ class AcquisitionManifestTests(unittest.TestCase):
             "schema_version": 1,
             "dataset_id": "uci-sms-spam",
             "source_version": "uci-release-v1",
+            "source_file_selection": "SMSSpamCollection",
             "files": [
                 {
                     "path": "SMSSpamCollection",
@@ -92,6 +94,16 @@ class AcquisitionManifestTests(unittest.TestCase):
             self.manifest_path.read_bytes()
         ).hexdigest()
         with self.assertRaisesRegex(PermissionError, "source version"):
+            verify_manifest_for_input(self.manifest_path, self.source, self.dataset)
+
+    def test_manifest_file_selection_must_match_registry(self):
+        manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        manifest["source_file_selection"] = "another-file.tsv"
+        self.manifest_path.write_text(json.dumps(manifest) + "\\n", encoding="utf-8")
+        self.dataset["files_manifest_sha256"] = hashlib.sha256(
+            self.manifest_path.read_bytes()
+        ).hexdigest()
+        with self.assertRaisesRegex(PermissionError, "file selection"):
             verify_manifest_for_input(self.manifest_path, self.source, self.dataset)
 
     def test_ambiguous_or_missing_file_entry_is_rejected(self):
