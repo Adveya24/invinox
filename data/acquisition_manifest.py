@@ -57,6 +57,9 @@ def verify_manifest_for_input(
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("Acquisition manifest must be valid UTF-8 JSON") from exc
 
+    if not isinstance(manifest, dict):
+        raise ValueError("Acquisition manifest root must be a JSON object")
+
     dataset_id = approved_dataset.get("id")
     source_version = approved_dataset.get("source_version_pin")
     if manifest.get("schema_version") != 1:
