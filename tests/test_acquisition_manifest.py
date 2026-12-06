@@ -61,6 +61,14 @@ class AcquisitionManifestTests(unittest.TestCase):
         with self.assertRaisesRegex(PermissionError, "SHA-256"):
             verify_manifest_for_input(self.manifest_path, self.source, self.dataset)
 
+    def test_non_object_manifest_root_is_rejected(self):
+        self.manifest_path.write_text("[]\\n", encoding="utf-8")
+        self.dataset["files_manifest_sha256"] = hashlib.sha256(
+            self.manifest_path.read_bytes()
+        ).hexdigest()
+        with self.assertRaisesRegex(ValueError, "root must be a JSON object"):
+            verify_manifest_for_input(self.manifest_path, self.source, self.dataset)
+
     def test_changed_manifest_is_rejected(self):
         self.manifest_path.write_text("{}\n", encoding="utf-8")
         with self.assertRaisesRegex(PermissionError, "manifest SHA-256"):
