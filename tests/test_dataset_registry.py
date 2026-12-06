@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from data.registry import require_approved_dataset
+from data.registry import load_registry, require_approved_dataset, require_ingestion_authorized
 
 
 def valid_record():
@@ -90,6 +90,21 @@ class DatasetRegistryGateTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             require_approved_dataset("example", self.path)
+
+    def test_repo_registry_keeps_all_eleven_candidates_unapproved(self):
+        registry = load_registry()
+        self.assertEqual(len(registry["datasets"]), 11)
+        for item in registry["datasets"]:
+            self.assertEqual(item["status"], "candidate")
+            self.assertEqual(item["license_review_status"], "pending")
+            self.assertEqual(item["acquisition_status"], "not_authorized")
+            self.assertEqual(item["download_status"], "not_downloaded")
+            self.assertEqual(item["ingestion_status"], "not_approved")
+            self.assertEqual(item["training_status"], "not_approved")
+            with self.assertRaises(PermissionError):
+                require_ingestion_authorized(item["id"])
+            with self.assertRaises(PermissionError):
+                require_approved_dataset(item["id"])
 
 
 if __name__ == "__main__":

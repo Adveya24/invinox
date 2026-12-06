@@ -90,6 +90,38 @@ class SourceAdapterTests(unittest.TestCase):
         self.assertTrue(get_adapter("nist-nvd").structured_retrieval_only)
         self.assertTrue(get_adapter("world-bank-open-data").structured_retrieval_only)
 
+    def test_pipeline_categories_and_holds_cover_all_eleven_sources(self):
+        categories = {dataset_id: get_adapter(dataset_id).pipeline_category for dataset_id in EXPECTED_DATASETS}
+        self.assertEqual(
+            categories,
+            {
+                "fineweb-edu": "general_pretraining",
+                "wikipedia-dumps": "general_pretraining",
+                "indiccorp-v2": "general_pretraining",
+                "uci-sms-spam": "specialist_classification",
+                "phishing-email-curated": "specialist_classification",
+                "cisa-kev": "structured_retrieval",
+                "nist-nvd": "structured_retrieval",
+                "data-gov-in": "structured_retrieval",
+                "world-bank-open-data": "structured_retrieval",
+                "openstax": "conditional_reference",
+                "project-gutenberg": "conditional_reference",
+            },
+        )
+        self.assertTrue(get_adapter("phishing-email-curated").privacy_hold)
+        self.assertTrue(get_adapter("openstax").rights_hold)
+        self.assertTrue(get_adapter("project-gutenberg").rights_hold)
+
+        valid_gov, errors_gov = validate_source_record("data-gov-in", {"resource_id": "res-123"})
+        self.assertTrue(valid_gov, errors_gov)
+        invalid_gov, _ = validate_source_record("data-gov-in", {"title": "missing id"})
+        self.assertFalse(invalid_gov)
+
+        valid_wb, errors_wb = validate_source_record("world-bank-open-data", {"indicator_id": "NY.GDP.MKTP.CD"})
+        self.assertTrue(valid_wb, errors_wb)
+        invalid_wb, _ = validate_source_record("world-bank-open-data", {"value": 100})
+        self.assertFalse(invalid_wb)
+
 
 if __name__ == "__main__":
     unittest.main()

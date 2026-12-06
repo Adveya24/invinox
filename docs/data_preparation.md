@@ -1,6 +1,6 @@
 # Invinox data preparation engine (v1)
 
-**Status:** Offline canonical-record preparation engine plus local readers for FineWeb-Edu Parquet, UCI SMS TSV and Wikimedia XML.  
+**Status:** Offline canonical-record preparation engine plus local readers for FineWeb-Edu Parquet, IndicCorpV2, UCI SMS TSV and Wikimedia XML, and a separate AST-based Wikipedia renderer.  
 **Network behaviour:** No HTTP requests, API calls or dataset downloads.
 
 ## Canonical JSONL contract
@@ -24,19 +24,15 @@ Each source reader emits one JSON object per line:
 
 For a classification example, `labels` must contain the source label, for example `{"class":"spam"}`. For ordinary pretraining, labels must be empty. Raw, unnormalised records do not satisfy this interface.
 
-## Implemented source readers
+## Implemented source readers and transformers
 
-- FineWeb-Edu Parquet: local, batch-streamed reader using PyArrow. Reads `text` plus allowlisted provenance/quality fields, and retains the educational score as metadata only. It never downloads shards or scans a repository.
-- UCI SMS Spam: source-specific TSV reader; validates `ham`/`spam`, preserves the message body and emits classifier labels.
-- Wikimedia pages-articles XML: streaming reader for XML, XML.BZ2 and XML.GZ; latest revision only; main namespace and non-redirect pages by default; raw wikitext is retained and explicitly tagged as not training-ready. The preparation engine rejects it until a later parser emits verified plain text.
+- **FineWeb-Edu Parquet** (`iter_fineweb_edu_parquet`): local, batch-streamed reader using PyArrow (`requirements-parquet.txt`). Validates a string-compatible `text` column, skips null/empty text rows, reads only allowlisted provenance/quality fields, normalises blank optional strings, and retains the educational score as metadata only.
+- **AI4Bharat IndicCorpV2** (`iter_indiccorp_v2`): batch-streamed reader supporting explicit `IndicCorpV2SchemaConfig` configurations (`txt_lines`, `txt_paragraphs`, `jsonl`, `parquet`). Preserves per-record language identifiers, split tags (`hin_Deva`, `mar_Deva`, etc.), `release_series: "IndicCorpV2"`, and document IDs; fails closed on format omission or language mismatch.
+- **UCI SMS Spam** (`iter_uci_sms_tsv`): source-specific TSV reader; validates `ham`/`spam`, preserves tabs inside the message body and emits classifier labels.
+- **Wikimedia pages-articles XML** (`iter_wikipedia_xml`): streaming reader for XML, XML.BZ2 and XML.GZ; latest revision only; main namespace and non-redirect pages by default; raw wikitext is retained and explicitly tagged `text_state: "raw_wikitext"`.
+- **Wikipedia AST text renderer** (`data/wikipedia_renderer.py`, `scripts/render_wikipedia.py`): separate `mwparserfromhell`-based stage (`requirements-wikipedia.txt`) that transforms `raw_wikitext` records into `rendered_plain_text` records while preserving page/revision/licence provenance, recording `transformations_applied`, and rejecting redirects, non-wikitext models, residual markup, or malformed output.
 
-All three readers produce canonical JSONL. FineWeb-Edu requires the optional dependency:
-
-```bash
-python -m pip install -r requirements-parquet.txt
-```
-
-FineWeb reader tests use synthetic batches and do not require PyArrow to be installed. The ingestion CLI refuses to proceed unless the dataset has passed the existing registry ingestion gate and the local source file matches a SHA-256-pinned acquisition manifest.
+The ingestion CLI (`scripts/read_dataset.py`), Wikipedia renderer CLI (`scripts/render_wikipedia.py`), and preparation CLI (`scripts/prepare_dataset.py`) all refuse to proceed unless the dataset has passed `require_ingestion_authorized()` in `configs/dataset_registry.json`, and `scripts/read_dataset.py` additionally verifies the exact local source file against a SHA-256-pinned acquisition manifest.
 
 ## Acquisition manifest contract
 
@@ -63,67 +59,38 @@ Schema:
 ## What the preparation engine does
 
 - Checks source dataset identity and immutable version on each canonical record.
-- Normalises Unicode and whitespace conservatively.
+- Rejects `wikipedia-dumps` records unless `source.text_state == "rendered_plain_text"` (never accepts `raw_wikitext` or unverified states).
+- Blocks `phishing-email-curated` with a fail-closed `PermissionError` until a privacy detection/redaction pipeline exists.
+- Normalises Unicode (NFKC) and whitespace conservatively.
 - Applies basic length, alphanumeric-ratio and repeated-character quality checks.
 - Calculates exact text SHA-256 and deduplicates using SQLite.
 - Quarantines exact duplicate text with conflicting classification labels by excluding that digest from output.
-- Adds Unicode script hints. These are NOT language identification; e.g. Devanagari may represent Hindi, Marathi, Sanskrit or other languages.
+- Adds Unicode script hints (`language_script`). These are NOT language identification; e.g. Devanagari may represent Hindi, Marathi, Sanskrit or other languages.
+- Preserves and summarises `language_counts` from `source.language` separately from script hints.
 - Writes deterministic train/validation/test splits.
-- Writes a preparation manifest with input/output SHA-256, counts, script distribution, rejection reasons and source version.
+- Writes a preparation manifest (`preparation_manifest.json`) with input/output SHA-256, counts, script distribution, language distribution, rejection reasons and source version.
 - Does not include rejected source text in logs or reports.
 
 ## Pipeline modes
 
 ### Pretraining
 
-Configured text candidates only: FineWeb-Edu, Wikipedia, IndicCorpV2, OpenStax and Project Gutenberg. Labels are rejected. Default minimum length is 100 characters. Hash-based deterministic split is 98% training, 1% validation, 1% test.
+Configured text candidates only: FineWeb-Edu, Wikipedia (rendered), IndicCorpV2, OpenStax and Project Gutenberg. Labels are rejected. Default minimum length is 100 characters. Hash-based deterministic split is 98% training, 1% validation, 1% test.
 
 ### Classification
 
-Currently only UCI SMS Spam and Phishing Email Curated Datasets. Labels are mandatory. Default minimum text length is one character. Deduplication occurs before a deterministic per-label 80/10/10 split; very small labels may have no validation sample.
+Currently only UCI SMS Spam and Phishing Email Curated Datasets (the latter disabled on privacy hold). Labels are mandatory. Default minimum text length is one character. Deduplication occurs before a deterministic per-label 80/10/10 split; very small labels may have no validation sample.
 
-**Privacy hold:** The Phishing Email corpus must not be processed until a separate privacy-screening and redaction stage has been implemented and verified. The present pipeline does not automatically detect or redact personal information.
+**Privacy hold:** The Phishing Email corpus must not be processed until a separate privacy-screening and redaction stage has been implemented and verified.
 
 ### Structured retrieval
 
-CISA KEV, NVD, data.gov.in and World Bank are deliberately blocked from flattening into language-model text. They require structured source-specific readers, schema validators and retrieval-index manifests. Those are separate future modules.
-
-## CLI commands
-
-FineWeb-Edu local Parquet conversion (requires explicit ingestion approval and a verified local acquisition manifest):
-
-```bash
-python -m scripts.read_dataset \
-  --dataset-id fineweb-edu \
-  --input /path/to/approved-fineweb-shard.parquet \
-  --manifest /path/to/acquisition-manifest.json \
-  --output /path/to/fineweb.canonical.jsonl
-```
-
-Source conversion (requires completed ingestion approval plus a locally available, hash-matching acquisition manifest):
-
-```bash
-python -m scripts.read_dataset \
-  --dataset-id uci-sms-spam \
-  --input /path/to/SMSSpamCollection \
-  --manifest /path/to/acquisition-manifest.json \
-  --output /path/to/uci-sms-spam.canonical.jsonl
-```
-
-Canonical preparation (also checks the ingestion gate):
-
-```bash
-python -m scripts.prepare_dataset \
-  --dataset-id uci-sms-spam \
-  --purpose classification \
-  --input /path/to/uci-sms-spam.canonical.jsonl \
-  --output-dir /path/to/prepared/uci-sms-spam
-```
+CISA KEV, NVD, data.gov.in and World Bank are deliberately blocked from flattening into language-model text. They require structured source-specific readers, schema validators and retrieval-index manifests.
 
 ## Important limitations
 
 - No source reader downloads files or calls an API.
-- IndicCorpV2, phishing CSV, OpenStax, Project Gutenberg and structured retrieval readers are not implemented.
-- The Wikipedia reader emits raw wikitext, not rendered article prose.
+- Phishing CSV, OpenStax, Project Gutenberg and structured retrieval readers (CISA KEV, NVD, data.gov.in, World Bank) are not implemented.
+- Wikipedia template expansion and table rendering are intentionally omitted; conservative omission avoids corrupting prose with template code or navigation debris.
 - Unicode/script detection and quality filtering are not privacy safeguards.
-- No current dataset has acquisition, ingestion or training approval. Do not run the real-data commands until the corresponding registry gates have been deliberately completed.
+- No current dataset has acquisition, ingestion or training approval.
