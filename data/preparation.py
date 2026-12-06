@@ -254,6 +254,19 @@ def prepare_normalized_jsonl(
                     stats["malformed"] += 1
                     continue
 
+                # Check the immutable source version before generic record
+                # validation so the report records the precise failure reason.
+                if isinstance(raw, dict):
+                    source_meta = raw.get("source")
+                    if (
+                        isinstance(source_meta, dict)
+                        and source_meta.get("dataset_id") == dataset_id
+                        and source_meta.get("version") != source_version
+                    ):
+                        stats["rejected"] += 1
+                        reject_reasons["source_version_mismatch"] += 1
+                        continue
+
                 normalized, error = _validate_canonical_record(raw, dataset_id, purpose)
                 if error:
                     stats["rejected"] += 1
