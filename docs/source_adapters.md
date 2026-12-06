@@ -29,7 +29,7 @@ Structured records are deliberately not flattened into generic pretraining text.
 
 `data/raw_readers.py::iter_wikipedia_xml` streams namespaced or unnamespaced pages-articles XML, including `.bz2` and `.gz` files. It selects the latest revision, supports both legacy revision text and slot-based main content, and by default excludes non-main namespaces and redirects.
 
-The reader retains **raw wikitext**. It does not expand templates, render references, remove markup, parse categories, or claim that wikitext is already clean prose. Those transformations require a separate tested stage. Page and revision IDs, page title, namespace, language, content model, source version and licence metadata are retained.
+The reader retains **raw wikitext** and tags it `text_state: raw_wikitext`. It does not expand templates, render references, remove markup, parse categories, or claim that wikitext is already clean prose. The preparation engine rejects this state as not training-ready until a separate tested renderer emits plain text. Page and revision IDs, page title, namespace, language, content model, source version and licence metadata are retained.
 
 ## Approval-gated CLI
 
