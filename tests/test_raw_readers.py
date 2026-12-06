@@ -127,7 +127,8 @@ class RawReaderTests(unittest.TestCase):
 
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["text"], "Slot based content")
-        self.assertEqual(rows[0]["source"]["content_model"], "wikitext")\n        self.assertEqual(rows[0]["source"]["text_state"], "raw_wikitext")
+        self.assertEqual(rows[0]["source"]["content_model"], "wikitext")
+        self.assertEqual(rows[0]["source"]["text_state"], "raw_wikitext")
 
     def test_wikipedia_options_can_include_non_main_namespace_and_redirects(self):
         source = self.root / "enwiki.xml"
