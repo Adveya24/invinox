@@ -199,7 +199,7 @@ def iter_wikipedia_xml(
                         "revision_id": revision_id,
                         "page_title": title,
                         "page_namespace": namespace,
-                        "content_model": content_model or "unknown",
+                        "content_model": content_model or "unknown",\n                        "text_state": "raw_wikitext",
                     }
                     yield {"text": text_value, "labels": {}, "source": source}
                     emitted += 1
