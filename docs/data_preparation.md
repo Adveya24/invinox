@@ -1,6 +1,6 @@
 # Invinox data preparation engine (v1)
 
-**Status:** Offline canonical-record preparation engine plus the first two source readers.  
+**Status:** Offline canonical-record preparation engine plus local readers for FineWeb-Edu Parquet, UCI SMS TSV and Wikimedia XML.  
 **Network behaviour:** No HTTP requests, API calls or dataset downloads.
 
 ## Canonical JSONL contract
@@ -26,10 +26,17 @@ For a classification example, `labels` must contain the source label, for exampl
 
 ## Implemented source readers
 
+- FineWeb-Edu Parquet: local, batch-streamed reader using PyArrow. Reads `text` plus allowlisted provenance/quality fields, and retains the educational score as metadata only. It never downloads shards or scans a repository.
 - UCI SMS Spam: source-specific TSV reader; validates `ham`/`spam`, preserves the message body and emits classifier labels.
 - Wikimedia pages-articles XML: streaming reader for XML, XML.BZ2 and XML.GZ; latest revision only; main namespace and non-redirect pages by default; raw wikitext is retained and explicitly tagged as not training-ready. The preparation engine rejects it until a later parser emits verified plain text.
 
-Both readers produce canonical JSONL. The ingestion CLI refuses to proceed unless the dataset has passed the existing registry ingestion gate and the local source file matches a SHA-256-pinned acquisition manifest.
+All three readers produce canonical JSONL. FineWeb-Edu requires the optional dependency:
+
+```bash
+python -m pip install -r requirements-parquet.txt
+```
+
+FineWeb reader tests use synthetic batches and do not require PyArrow to be installed. The ingestion CLI refuses to proceed unless the dataset has passed the existing registry ingestion gate and the local source file matches a SHA-256-pinned acquisition manifest.
 
 ## Acquisition manifest contract
 
@@ -83,6 +90,16 @@ CISA KEV, NVD, data.gov.in and World Bank are deliberately blocked from flatteni
 
 ## CLI commands
 
+FineWeb-Edu local Parquet conversion (requires explicit ingestion approval and a verified local acquisition manifest):
+
+```bash
+python -m scripts.read_dataset \
+  --dataset-id fineweb-edu \
+  --input /path/to/approved-fineweb-shard.parquet \
+  --manifest /path/to/acquisition-manifest.json \
+  --output /path/to/fineweb.canonical.jsonl
+```
+
 Source conversion (requires completed ingestion approval plus a locally available, hash-matching acquisition manifest):
 
 ```bash
@@ -106,7 +123,7 @@ python -m scripts.prepare_dataset \
 ## Important limitations
 
 - No source reader downloads files or calls an API.
-- FineWeb-Edu Parquet, IndicCorpV2, phishing CSV, OpenStax, Project Gutenberg and structured retrieval readers are not implemented.
+- IndicCorpV2, phishing CSV, OpenStax, Project Gutenberg and structured retrieval readers are not implemented.
 - The Wikipedia reader emits raw wikitext, not rendered article prose.
 - Unicode/script detection and quality filtering are not privacy safeguards.
 - No current dataset has acquisition, ingestion or training approval. Do not run the real-data commands until the corresponding registry gates have been deliberately completed.
