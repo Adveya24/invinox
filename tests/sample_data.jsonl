@@ -1,0 +1,5 @@
+{"id":"doc-001","url":"https://example.org/one","language":"en","text":"Invinox is an independent language model research project focused on building a decoder only transformer from randomly initialized parameters."}
+{"id":"doc-002","url":"https://example.org/two","language":"en","text":"Invinox is an independent language model research project focused on building a decoder only transformer from randomly initialized parameters."}
+{"id":"doc-003","url":"https://example.org/three","language":"en","text":"Transformer networks use attention mechanisms to process sequences of tokens. They combine learned projections with feed forward neural networks and residual connections."}
+{"id":"doc-004","url":"https://example.org/four","language":"en","text":"tiny"}
+not valid json
