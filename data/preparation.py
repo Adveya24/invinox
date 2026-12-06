@@ -156,7 +156,8 @@ def _split_classification(conn: sqlite3.Connection, output_dir: Path) -> dict[st
             offsets[labels_json] += 1
 
             if total < 3:
-                split = "train" if index < total - 1 else "test"
+                # Keep the sole example in train; with two, reserve one test row.
+                split = "train" if index < max(1, total - 1) else "test"
             else:
                 train_end = max(1, int(total * 0.8))
                 val_end = max(train_end + 1, int(total * 0.9))
