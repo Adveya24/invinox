@@ -124,6 +124,106 @@ class TokenizedShardsTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 build_shards_main()
 
+    def test_large_corpus_bounded_shuffle_cross_shard_language_and_resume(self):
+        texts = [
+            f"English scientific document {i} discussing thermodynamics, calculus, and optimization methods in detail."
+            for i in range(1500)
+        ] + [
+            f"भारत में विज्ञान और प्रौद्योगिकी का इतिहास अत्यंत समृद्ध है दस्तावेज़ संख्या {i}।"
+            for i in range(1000)
+        ]
+        tok = train_bpe(texts[:200] * 3, vocab_size=640, min_frequency=2)
+        tok_meta = save_tokenizer_artifact(tok, self.root / "tok_large", target_vocab_size=640)
+
+        train_p = self.root / "large_train.jsonl"
+        val_p = self.root / "large_val.jsonl"
+        with train_p.open("w", encoding="utf-8") as fh:
+            # One extra-long Hindi document spanning multiple chunks and shards
+            long_hi = ("भारत में खगोल विज्ञान, गणित, चिकित्सा और साहित्य की दीर्घ परंपरा रही है। " * 25).strip()
+            fh.write(json.dumps({"text": long_hi, "source": {"dataset_id": "indiccorp-v2", "language": "hi"}}, ensure_ascii=False) + "\n")
+            for idx, txt in enumerate(texts):
+                lang = "en" if idx < 1500 else "hi"
+                ds = "fineweb-edu" if lang == "en" else "indiccorp-v2"
+                fh.write(json.dumps({"text": txt, "source": {"dataset_id": ds, "language": lang}}, ensure_ascii=False) + "\n")
+        val_p.write_text(
+            json.dumps({"text": texts[0], "source": {"dataset_id": "fineweb-edu", "language": "en"}}) + "\n",
+            encoding="utf-8",
+        )
+
+        cfg = ShardBuilderConfig(
+            sequence_length=32,
+            max_tokens_per_shard=2000,
+            cross_document_packing=True,
+            pad_final_remainder=True,
+            shuffle_seed=77,
+            shuffle_buckets=8,
+            shuffle_buffer_docs=64,
+        )
+        dir_a = self.root / "shards_a"
+        dir_b = self.root / "shards_b"
+        m_a = build_tokenized_shards(
+            {"train": train_p, "validation": val_p},
+            dir_a,
+            tok,
+            tokenizer_version=tok_meta["version"],
+            tokenizer_sha256=tok_meta["tokenizer_sha256"],
+            source_manifest_hashes={"fineweb-edu": "a" * 64, "indiccorp-v2": "b" * 64},
+            config=cfg,
+        )
+        m_b = build_tokenized_shards(
+            {"train": train_p, "validation": val_p},
+            dir_b,
+            tok,
+            tokenizer_version=tok_meta["version"],
+            tokenizer_sha256=tok_meta["tokenizer_sha256"],
+            source_manifest_hashes={"fineweb-edu": "a" * 64, "indiccorp-v2": "b" * 64},
+            config=cfg,
+        )
+
+        # Deterministic rerun + zero document loss + multiple shards
+        self.assertEqual(m_a["splits"]["train"]["documents"], 2501)
+        self.assertGreater(len(m_a["shards"]), 5)
+        self.assertEqual([s["sha256"] for s in m_a["shards"]], [s["sha256"] for s in m_b["shards"]])
+
+        # Exact per-shard token/language accounting invariant on EVERY shard!
+        for shard in m_a["shards"]:
+            lang_sum = sum(shard["language_counts"].values())
+            self.assertEqual(lang_sum + shard["padded_tokens"], shard["num_tokens"])
+        total_lang = sum(m_a["language_distribution"].values())
+        total_pad = sum(m_a["padded_tokens_by_split"].values())
+        self.assertEqual(total_lang + total_pad, m_a["total_tokens"])
+
+        # Sub-split interruption + resume yields byte-identical shards!
+        dir_res = self.root / "shards_resume"
+        def _interrupt_after_bucket_2(_split: str, unit_idx: int) -> None:
+            if unit_idx == 2:
+                raise RuntimeError("Simulated mid-split interruption")
+
+        with self.assertRaisesRegex(RuntimeError, "Simulated mid-split interruption"):
+            build_tokenized_shards(
+                {"train": train_p, "validation": val_p},
+                dir_res,
+                tok,
+                tokenizer_version=tok_meta["version"],
+                tokenizer_sha256=tok_meta["tokenizer_sha256"],
+                source_manifest_hashes={"fineweb-edu": "a" * 64, "indiccorp-v2": "b" * 64},
+                config=cfg,
+                resume=True,
+                _bucket_hook=_interrupt_after_bucket_2,
+            )
+        m_res = build_tokenized_shards(
+            {"train": train_p, "validation": val_p},
+            dir_res,
+            tok,
+            tokenizer_version=tok_meta["version"],
+            tokenizer_sha256=tok_meta["tokenizer_sha256"],
+            source_manifest_hashes={"fineweb-edu": "a" * 64, "indiccorp-v2": "b" * 64},
+            config=cfg,
+            resume=True,
+        )
+        self.assertEqual([s["sha256"] for s in m_res["shards"]], [s["sha256"] for s in m_a["shards"]])
+        self.assertEqual(m_res["language_distribution"], m_a["language_distribution"])
+
 
 if __name__ == "__main__":
     unittest.main()

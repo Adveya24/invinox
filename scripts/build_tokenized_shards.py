@@ -32,6 +32,8 @@ def main():
     parser.add_argument("--no-cross-doc-packing", action="store_true")
     parser.add_argument("--pad-remainder", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--shuffle-buckets", type=int, default=32)
+    parser.add_argument("--shuffle-buffer-docs", type=int, default=4096)
     args = parser.parse_args()
 
     source_hashes = {}
@@ -54,6 +56,8 @@ def main():
         cross_document_packing=not args.no_cross_doc_packing,
         pad_final_remainder=args.pad_remainder,
         shuffle_seed=args.seed,
+        shuffle_buckets=args.shuffle_buckets,
+        shuffle_buffer_docs=args.shuffle_buffer_docs,
     )
     manifest = build_tokenized_shards(
         split_inputs,
