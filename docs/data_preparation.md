@@ -1,11 +1,11 @@
 # Invinox data preparation engine (v1)
 
-**Status:** Offline canonical-record preparation engine; source-specific file readers are not yet implemented.  
+**Status:** Offline canonical-record preparation engine plus the first two source readers.  
 **Network behaviour:** No HTTP requests, API calls or dataset downloads.
 
 ## Canonical JSONL contract
 
-Each source reader will emit one JSON object per line:
+Each source reader emits one JSON object per line:
 
 ```json
 {
@@ -24,9 +24,37 @@ Each source reader will emit one JSON object per line:
 
 For a classification example, `labels` must contain the source label, for example `{"class":"spam"}`. For ordinary pretraining, labels must be empty. Raw, unnormalised records do not satisfy this interface.
 
-## What the engine does
+## Implemented source readers
 
-- Checks source dataset identity and immutable version on each record.
+- UCI SMS Spam: source-specific TSV reader; validates `ham`/`spam`, preserves the message body and emits classifier labels.
+- Wikimedia pages-articles XML: streaming reader for XML, XML.BZ2 and XML.GZ; latest revision only; main namespace and non-redirect pages by default; raw wikitext is retained rather than incorrectly treated as rendered prose.
+
+Both readers produce canonical JSONL. The ingestion CLI refuses to proceed unless the dataset has passed the existing registry ingestion gate and the local source file matches a SHA-256-pinned acquisition manifest.
+
+## Acquisition manifest contract
+
+The manifest itself must have the SHA-256 recorded in `files_manifest_sha256` in the registry. It declares the dataset ID, pinned source version and exact source files. Every selected input is matched to exactly one manifest entry by basename and then verified using byte size and SHA-256. The local manifest is supplied explicitly; this tool does not fetch it from a URI.
+
+Schema:
+
+```json
+{
+  "schema_version": 1,
+  "dataset_id": "uci-sms-spam",
+  "source_version": "immutable-release-or-revision",
+  "files": [
+    {
+      "path": "SMSSpamCollection",
+      "size_bytes": 123456,
+      "sha256": "64-character-file-sha256"
+    }
+  ]
+}
+```
+
+## What the preparation engine does
+
+- Checks source dataset identity and immutable version on each canonical record.
 - Normalises Unicode and whitespace conservatively.
 - Applies basic length, alphanumeric-ratio and repeated-character quality checks.
 - Calculates exact text SHA-256 and deduplicates using SQLite.
@@ -39,37 +67,45 @@ For a classification example, `labels` must contain the source label, for exampl
 ## Pipeline modes
 
 ### Pretraining
+
 Configured text candidates only: FineWeb-Edu, Wikipedia, IndicCorpV2, OpenStax and Project Gutenberg. Labels are rejected. Default minimum length is 100 characters. Hash-based deterministic split is 98% training, 1% validation, 1% test.
 
 ### Classification
+
 Currently only UCI SMS Spam and Phishing Email Curated Datasets. Labels are mandatory. Default minimum text length is one character. Deduplication occurs before a deterministic per-label 80/10/10 split; very small labels may have no validation sample.
 
+**Privacy hold:** The Phishing Email corpus must not be processed until a separate privacy-screening and redaction stage has been implemented and verified. The present pipeline does not automatically detect or redact personal information.
+
 ### Structured retrieval
+
 CISA KEV, NVD, data.gov.in and World Bank are deliberately blocked from flattening into language-model text. They require structured source-specific readers, schema validators and retrieval-index manifests. Those are separate future modules.
 
-## Run offline tests
+## CLI commands
+
+Source conversion (requires completed ingestion approval plus a locally available, hash-matching acquisition manifest):
 
 ```bash
-python -m unittest discover -s tests -p "test_preparation.py" -v
+python -m scripts.read_dataset \
+  --dataset-id uci-sms-spam \
+  --input /path/to/SMSSpamCollection \
+  --manifest /path/to/acquisition-manifest.json \
+  --output /path/to/uci-sms-spam.canonical.jsonl
 ```
 
-## Run the real-data preparation CLI (blocked until approvals)
+Canonical preparation (also checks the ingestion gate):
 
 ```bash
 python -m scripts.prepare_dataset \
-  --dataset-id fineweb-edu \
-  --purpose pretraining \
-  --input /path/to/approved/canonical.jsonl \
-  --output-dir /path/to/prepared/fineweb-edu
+  --dataset-id uci-sms-spam \
+  --purpose classification \
+  --input /path/to/uci-sms-spam.canonical.jsonl \
+  --output-dir /path/to/prepared/uci-sms-spam
 ```
 
-The CLI calls `require_ingestion_authorized()` before it opens the input file. It requires cleared rights review, acquisition recorded, a pinned source version, a file manifest SHA-256 and explicit ingestion authorisation. All current Invinox candidates fail this gate, as intended.
+## Important limitations
 
-## Important limitation
-
-This is not yet a reader for raw Parquet, MediaWiki XML, UCI TSV, phishing CSVs, NVD JSON, government APIs, World Bank API responses, textbooks or ebooks. The next development step is to implement and test those source-format readers one at a time. Source readers must never fetch data themselves until acquisition is explicitly authorised.
-
-
-## Privacy limitation
-
-This v1 pipeline does **not** perform automated personal-data detection or redaction. It preserves source text. Email addresses, phone numbers, names, signatures, account identifiers and other sensitive data may therefore remain in output. In particular, the phishing-email corpus must not be processed for downstream training until a separate privacy review and redaction step has been implemented and verified. Do not treat Unicode/script detection or general quality filtering as a privacy safeguard.
+- No source reader downloads files or calls an API.
+- FineWeb-Edu Parquet, IndicCorpV2, phishing CSV, OpenStax, Project Gutenberg and structured retrieval readers are not implemented.
+- The Wikipedia reader emits raw wikitext, not rendered article prose.
+- Unicode/script detection and quality filtering are not privacy safeguards.
+- No current dataset has acquisition, ingestion or training approval. Do not run the real-data commands until the corresponding registry gates have been deliberately completed.
