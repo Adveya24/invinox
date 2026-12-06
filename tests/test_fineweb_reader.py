@@ -1,7 +1,10 @@
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+PYARROW_AVAILABLE = importlib.util.find_spec('pyarrow') is not None
 
 from data.raw_readers import iter_fineweb_edu_parquet
 
@@ -164,6 +167,31 @@ class FineWebParquetReaderTests(unittest.TestCase):
     def test_missing_local_file_is_rejected_before_parquet_open(self):
         with self.assertRaises(FileNotFoundError):
             list(iter_fineweb_edu_parquet(self.path / "missing.parquet", METADATA))
+
+
+    @unittest.skipUnless(PYARROW_AVAILABLE, "Install requirements-parquet.txt for the real Parquet integration fixture")
+    def test_reads_a_synthetic_parquet_file_with_pyarrow(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        source = self.path.with_name("synthetic-real.parquet")
+        table = pa.table(
+            {
+                "text": ["Synthetic Parquet article one.", "Synthetic Parquet article two."],
+                "id": ["fixture-1", "fixture-2"],
+                "url": ["https://example.invalid/one", "https://example.invalid/two"],
+                "language": ["en", "hi"],
+                "score": [3.0, 2.5],
+            }
+        )
+        pq.write_table(table, source)
+
+        rows = list(iter_fineweb_edu_parquet(source, METADATA, batch_size=1))
+
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["source"]["record_id"], "fixture-1")
+        self.assertEqual(rows[0]["source"]["educational_score"], 3.0)
+        self.assertEqual(rows[1]["source"]["language"], "hi")
 
     def test_missing_source_metadata_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "version"):
