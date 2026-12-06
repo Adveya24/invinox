@@ -50,7 +50,7 @@ def verify_manifest_for_input(
     manifest_bytes = manifest_file.read_bytes()
     actual_manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
     if actual_manifest_hash.lower() != expected_manifest_hash.lower():
-        raise PermissionError("Local acquisition manifest does not match the registry SHA-256")
+        raise PermissionError("Local acquisition manifest SHA-256 does not match the registry SHA-256")
 
     try:
         manifest = json.loads(manifest_bytes.decode("utf-8"))
@@ -97,10 +97,10 @@ def verify_manifest_for_input(
         raise ValueError("Manifest file entry has an invalid size_bytes value")
 
     actual_file_hash, actual_size = _file_digest(source_file)
-    if actual_size != expected_size:
-        raise PermissionError("Local input size does not match the approved acquisition manifest")
     if actual_file_hash.lower() != expected_file_hash.lower():
         raise PermissionError("Local input SHA-256 does not match the approved acquisition manifest")
+    if actual_size != expected_size:
+        raise PermissionError("Local input size does not match the approved acquisition manifest")
 
     return {
         "path": entry["path"],
