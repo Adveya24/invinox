@@ -1,7 +1,7 @@
 # Invinox 3.087B First-Run Feasibility & Compute Plan
 
-**Status:** Planning document only — **no VMs, GPUs, TPUs, disks, or paid resources have been provisioned**.  
-**Reference date:** 2026-12-06  
+**Status:** Planning document only — **no VMs, GPUs, TPUs, disks, or paid resources have been provisioned**.
+**Reference date:** 2026-12-06
 **Blocking precondition:** Project GPU SKU eligibility and billing quota in GCP project `invinox` remain unresolved and must be verified before any launch.
 
 ---
