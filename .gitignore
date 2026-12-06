@@ -221,3 +221,30 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.json.key
+
+# Model weights and checkpoints
+*.pt
+*.pth
+*.safetensors
+*.ckpt
+*.bin
+
+# Datasets and generated artifacts
+datasets/
+outputs/
+checkpoints/
+model-weights/
+wandb/
+mlruns/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
