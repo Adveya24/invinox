@@ -1,3 +1,4 @@
+import hashlib
 import json
 import tempfile
 import unittest
@@ -13,7 +14,7 @@ def record(dataset_id, text, version="release-1", labels=None):
         "labels": labels or {},
         "source": {
             "dataset_id": dataset_id,
-            "record_id": str(abs(hash(text))),
+            "record_id": hashlib.sha256(text.encode("utf-8")).hexdigest(),
             "version": version,
             "license_id": "TEST-ONLY",
         },
@@ -111,6 +112,35 @@ class PreparationTests(unittest.TestCase):
             source_version="release-1",
         )
         self.assertEqual(result["script_counts"].get("Kannada"), 1)
+
+
+    def test_conflicting_labels_for_same_text_are_quarantined(self):
+        dataset_id = "uci-sms-spam"
+        same_text = "This exact message appears with conflicting labels"
+        self.write_records([
+            record(dataset_id, same_text, labels={"class": "spam"}),
+            record(dataset_id, same_text, labels={"class": "ham"}),
+            record(dataset_id, "A different legitimate message", labels={"class": "ham"}),
+        ])
+        result = prepare_normalized_jsonl(
+            self.input, self.output, dataset_id, "classification",
+            source_version="release-1",
+        )
+        self.assertEqual(result["conflicting_duplicate_labels"], 1)
+        self.assertEqual(result["accepted_unique"], 1)
+        self.assertEqual(sum(result["split_counts"].values()), 1)
+
+    def test_pretraining_text_requires_minimum_quality(self):
+        self.write_records([
+            record("fineweb-edu", "!!! ??? ### " * 20),
+            record("fineweb-edu", "This is a valid educational paragraph long enough for the test pipeline. " * 3),
+        ])
+        result = prepare_normalized_jsonl(
+            self.input, self.output, "fineweb-edu", "pretraining",
+            source_version="release-1",
+        )
+        self.assertEqual(result["accepted_unique"], 1)
+        self.assertEqual(result["rejection_reasons"]["low_alphanumeric_ratio"], 1)
 
 
 if __name__ == "__main__":
