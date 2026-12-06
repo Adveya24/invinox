@@ -20,6 +20,7 @@ from typing import Any, Iterable
 
 
 SUPPORTED_CONTENT_MODELS = {"wikitext", "unknown", ""}
+MAX_WIKITEXT_AST_DEPTH = 64
 
 REDIRECT_RE = re.compile(
     r"^\s*#(?:REDIRECT|पुनर्निर्देशन|पुर्ननिर्देशन|अनुशीर्षक)\b",
@@ -33,8 +34,22 @@ RESIDUAL_MARKUP_CHECKS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("residual_wikilink_markup", re.compile(r"\[\[|\]\]")),
     ("residual_ref_markup", re.compile(r"</?ref\b", re.IGNORECASE)),
     ("residual_comment_markup", re.compile(r"<!--|-->")),
+    (
+        "residual_html_or_tag_markup",
+        re.compile(
+            r"</?(?:references|gallery|math|chem|ce|table|tr|td|th|caption|"
+            r"div|span|script|style|syntaxhighlight|source|imagemap|timeline|"
+            r"score|templatedata|noinclude|onlyinclude|includeonly|nowiki)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    ("residual_heading_markup", re.compile(r"(?m)^\s*={2,}\s*[^=\n]+$")),
 )
 INFOBOX_DEBRIS_LINE_RE = re.compile(r"^\s*\|\s*[^|=\n]{1,40}\s*=")
+
+
+class _WikitextNestingError(ValueError):
+    """Internal sentinel raised when AST nesting exceeds MAX_WIKITEXT_AST_DEPTH."""
 
 # Case-folded namespace prefixes (English, Hindi, Marathi, and common Wikimedia namespaces)
 # that represent media, categories, templates, or navigation metadata rather than article prose.
@@ -143,7 +158,15 @@ def _render_wikilink_title(target: str) -> str:
     return cleaned
 
 
-def _render_nodes(nodes: list[Any], mwp: Any, applied: set[str]) -> str:
+def _render_nodes(
+    nodes: list[Any],
+    mwp: Any,
+    applied: set[str],
+    *,
+    depth: int = 0,
+) -> str:
+    if depth > MAX_WIKITEXT_AST_DEPTH:
+        raise _WikitextNestingError("Wikitext AST nesting exceeds safe limit")
     parts: list[str] = []
     for node in nodes:
         if isinstance(node, mwp.nodes.Text):
@@ -162,7 +185,7 @@ def _render_nodes(nodes: list[Any], mwp: Any, applied: set[str]) -> str:
             applied.add("decoded_html_entities")
             parts.append(decoded)
         elif isinstance(node, mwp.nodes.Heading):
-            heading_text = _render_nodes(node.title.nodes, mwp, applied).strip()
+            heading_text = _render_nodes(node.title.nodes, mwp, applied, depth=depth + 1).strip()
             if heading_text:
                 applied.add("rendered_headings")
                 parts.append(f"\n\n{heading_text}\n\n")
@@ -173,7 +196,7 @@ def _render_nodes(nodes: list[Any], mwp: Any, applied: set[str]) -> str:
                 applied.add("removed_category_and_media_links")
                 continue
             if node.text is not None:
-                display = _render_nodes(node.text.nodes, mwp, applied).strip()
+                display = _render_nodes(node.text.nodes, mwp, applied, depth=depth + 1).strip()
                 if display:
                     applied.add("rendered_wikilinks")
                     parts.append(display)
@@ -190,7 +213,7 @@ def _render_nodes(nodes: list[Any], mwp: Any, applied: set[str]) -> str:
                     parts.append(rendered_title)
         elif isinstance(node, mwp.nodes.ExternalLink):
             if node.brackets and node.title is not None:
-                label = _render_nodes(node.title.nodes, mwp, applied).strip()
+                label = _render_nodes(node.title.nodes, mwp, applied, depth=depth + 1).strip()
                 if label:
                     applied.add("rendered_external_links")
                     parts.append(label)
@@ -206,7 +229,7 @@ def _render_nodes(nodes: list[Any], mwp: Any, applied: set[str]) -> str:
                 applied.add("removed_non_prose_tags")
             elif tag_name in LIST_TAGS:
                 applied.add("rendered_lists")
-                inner = _render_nodes(node.contents.nodes, mwp, applied).strip()
+                inner = _render_nodes(node.contents.nodes, mwp, applied, depth=depth + 1).strip()
                 if inner:
                     parts.append(f"\n{inner}\n")
                 else:
@@ -215,7 +238,7 @@ def _render_nodes(nodes: list[Any], mwp: Any, applied: set[str]) -> str:
                 applied.add("normalized_line_breaks")
                 parts.append("\n")
             elif tag_name in BLOCK_TAGS:
-                inner = _render_nodes(node.contents.nodes, mwp, applied).strip()
+                inner = _render_nodes(node.contents.nodes, mwp, applied, depth=depth + 1).strip()
                 if inner:
                     applied.add("rendered_block_tags")
                     parts.append(f"\n\n{inner}\n\n")
@@ -224,7 +247,7 @@ def _render_nodes(nodes: list[Any], mwp: Any, applied: set[str]) -> str:
                     applied.add("stripped_inline_markup")
                 else:
                     applied.add("stripped_other_tags")
-                parts.append(_render_nodes(node.contents.nodes, mwp, applied))
+                parts.append(_render_nodes(node.contents.nodes, mwp, applied, depth=depth + 1))
     return "".join(parts)
 
 
@@ -268,8 +291,11 @@ def render_wikitext(wikitext: str, *, min_chars: int = 40) -> RenderResult:
 
     mwp = _load_mwparserfromhell()
     applied: set[str] = {"parsed_wikitext_ast"}
-    wikicode = mwp.parse(wikitext)
-    raw_rendered = _render_nodes(wikicode.nodes, mwp, applied)
+    try:
+        wikicode = mwp.parse(wikitext)
+        raw_rendered = _render_nodes(wikicode.nodes, mwp, applied, depth=0)
+    except (_WikitextNestingError, RecursionError):
+        return RenderResult(False, "", tuple(sorted(applied)), "excessive_wikitext_nesting")
     cleaned = _normalize_rendered_whitespace(raw_rendered)
     applied.add("normalized_whitespace")
 
@@ -279,15 +305,25 @@ def render_wikitext(wikitext: str, *, min_chars: int = 40) -> RenderResult:
     return RenderResult(True, cleaned, tuple(sorted(applied)), None)
 
 
+def _validate_source_version_arg(source_version: str | None) -> str | None:
+    if source_version is None:
+        return None
+    if not isinstance(source_version, str) or not source_version.strip():
+        raise ValueError("source_version must be a non-empty string when provided")
+    return source_version.strip()
+
+
 def render_wikipedia_record(
     record: dict[str, Any],
     *,
     min_chars: int = 40,
+    source_version: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Transform one raw Wikipedia canonical record into a training-ready record.
 
     Returns ``(rendered_record, None)`` on success or ``(None, reason)`` if rejected.
     """
+    expected_version = _validate_source_version_arg(source_version)
     if not isinstance(record, dict):
         return None, "record_not_object"
     source = record.get("source")
@@ -295,6 +331,8 @@ def render_wikipedia_record(
         return None, "missing_source_metadata"
     if source.get("dataset_id") != "wikipedia-dumps":
         return None, "source_dataset_id_mismatch"
+    if expected_version is not None and source.get("version") != expected_version:
+        return None, "source_version_mismatch"
     if source.get("text_state") != "raw_wikitext":
         return None, "expected_raw_wikitext_state"
 
@@ -331,8 +369,10 @@ def render_wikipedia_jsonl(
     output_path: str | Path,
     *,
     min_chars: int = 40,
+    source_version: str | None = None,
 ) -> dict[str, Any]:
     """Stream raw_wikitext Wikipedia JSONL into training-ready rendered JSONL atomically."""
+    expected_version = _validate_source_version_arg(source_version)
     source_path = Path(input_path)
     destination = Path(output_path)
     if not source_path.is_file():
@@ -346,6 +386,7 @@ def render_wikipedia_jsonl(
 
     stats: dict[str, Any] = {
         "dataset_id": "wikipedia-dumps",
+        "source_version": expected_version,
         "input_records": 0,
         "rendered_accepted": 0,
         "rejected": 0,
@@ -372,7 +413,11 @@ def render_wikipedia_jsonl(
                     stats["malformed"] += 1
                     continue
 
-                rendered, reason = render_wikipedia_record(raw, min_chars=min_chars)
+                rendered, reason = render_wikipedia_record(
+                    raw,
+                    min_chars=min_chars,
+                    source_version=expected_version,
+                )
                 if reason is not None or rendered is None:
                     stats["rejected"] += 1
                     reject_reasons[reason or "render_failed"] += 1
@@ -402,9 +447,15 @@ def iter_rendered_wikipedia_records(
     records: Iterable[dict[str, Any]],
     *,
     min_chars: int = 40,
+    source_version: str | None = None,
 ):
     """Yield successfully rendered Wikipedia records from an in-memory/stream iterable."""
+    expected_version = _validate_source_version_arg(source_version)
     for record in records:
-        rendered, reason = render_wikipedia_record(record, min_chars=min_chars)
+        rendered, reason = render_wikipedia_record(
+            record,
+            min_chars=min_chars,
+            source_version=expected_version,
+        )
         if reason is None and rendered is not None:
             yield rendered

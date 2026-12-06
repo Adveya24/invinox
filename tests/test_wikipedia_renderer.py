@@ -241,6 +241,52 @@ __NOTOC__
         self.assertIsNone(rendered)
         self.assertEqual(reason, "unsupported_content_model")
 
+        unclosed_div = render_wikitext(
+            'Valid prose <div class="navbox">broken unclosed div tag with enough characters here.'
+        )
+        self.assertFalse(unclosed_div.accepted)
+        self.assertEqual(unclosed_div.rejection_reason, "residual_html_or_tag_markup")
+
+        unclosed_gallery = render_wikitext(
+            "Valid prose <gallery>File:A.jpg|Caption without closing gallery tag and enough text."
+        )
+        self.assertFalse(unclosed_gallery.accepted)
+        self.assertEqual(unclosed_gallery.rejection_reason, "residual_html_or_tag_markup")
+
+        unclosed_heading = render_wikitext(
+            "== Broken heading\nValid paragraph text that is long enough to satisfy minimum length."
+        )
+        self.assertFalse(unclosed_heading.accepted)
+        self.assertEqual(unclosed_heading.rejection_reason, "residual_heading_markup")
+
+        deep_nested = "[[a|" * 70 + "core text" + "]]" * 70
+        nested_result = render_wikitext(deep_nested, min_chars=5)
+        self.assertFalse(nested_result.accepted)
+        self.assertEqual(nested_result.rejection_reason, "excessive_wikitext_nesting")
+
+        mismatched_version = {
+            "text": "'''Pune''' is a major city in [[Maharashtra]], [[India]], known for education and research.",
+            "labels": {},
+            "source": {
+                "dataset_id": "wikipedia-dumps",
+                "record_id": "55:550",
+                "page_id": "55",
+                "revision_id": "550",
+                "page_title": "Pune",
+                "language": "en",
+                "version": "different-dump-date",
+                "license_id": WIKI_METADATA["license_id"],
+                "content_model": "wikitext",
+                "text_state": "raw_wikitext",
+            },
+        }
+        rendered_v, reason_v = render_wikipedia_record(
+            mismatched_version,
+            source_version=WIKI_METADATA["version"],
+        )
+        self.assertIsNone(rendered_v)
+        self.assertEqual(reason_v, "source_version_mismatch")
+
     def test_render_wikipedia_cli_checks_registry_gate_before_reading(self):
         raw_jsonl = self.root / "raw.jsonl"
         out_jsonl = self.root / "rendered.jsonl"
@@ -295,6 +341,28 @@ __NOTOC__
         rows = [json.loads(line) for line in out_jsonl.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["source"]["text_state"], "rendered_plain_text")
+
+        # Mismatched source version in input JSONL must be rejected by the CLI.
+        bad_raw = self.root / "bad_version.jsonl"
+        bad_out = self.root / "bad_rendered.jsonl"
+        bad_record = dict(raw_record)
+        bad_record["source"] = dict(raw_record["source"], version="stale-dump-20250101")
+        write_canonical_jsonl([bad_record], bad_raw)
+        with patch("scripts.render_wikipedia.require_ingestion_authorized", return_value=approved_item):
+            with patch(
+                "sys.argv",
+                [
+                    "render_wikipedia.py",
+                    "--input",
+                    str(bad_raw),
+                    "--output",
+                    str(bad_out),
+                ],
+            ):
+                render_wikipedia_main()
+        self.assertEqual(bad_out.read_text(encoding="utf-8"), "")
+        summary = json.loads(bad_out.with_suffix(".render_summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(summary["rejection_reasons"], {"source_version_mismatch": 1})
 
 
 if __name__ == "__main__":

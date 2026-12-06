@@ -1,6 +1,6 @@
 # Invinox data preparation engine (v1)
 
-**Status:** Offline canonical-record preparation engine plus local readers for FineWeb-Edu Parquet, IndicCorpV2, UCI SMS TSV and Wikimedia XML, and a separate AST-based Wikipedia renderer.  
+**Status:** Offline canonical-record preparation engine plus local readers for FineWeb-Edu Parquet, IndicCorpV2, UCI SMS TSV and Wikimedia XML, and a separate AST-based Wikipedia renderer.
 **Network behaviour:** No HTTP requests, API calls or dataset downloads.
 
 ## Canonical JSONL contract

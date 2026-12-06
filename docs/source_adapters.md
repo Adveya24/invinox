@@ -1,6 +1,6 @@
 # Invinox source adapters
 
-**Status:** Offline raw readers implemented for FineWeb-Edu Parquet shards, AI4Bharat IndicCorpV2 (`txt_lines`, `txt_paragraphs`, `jsonl`, `parquet`), UCI SMS TSV, and Wikimedia pages-articles XML, plus a separate AST-based Wikipedia renderer (`data/wikipedia_renderer.py`). Other sources remain metadata-only.  
+**Status:** Offline raw readers implemented for FineWeb-Edu Parquet shards, AI4Bharat IndicCorpV2 (`txt_lines`, `txt_paragraphs`, `jsonl`, `parquet`), UCI SMS TSV, and Wikimedia pages-articles XML, plus a separate AST-based Wikipedia renderer (`data/wikipedia_renderer.py`). Other sources remain metadata-only.
 **Network behaviour:** Readers and renderers do not make HTTP requests, call APIs, download files, or access GCS.
 
 ## Run the tests

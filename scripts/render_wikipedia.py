@@ -27,6 +27,7 @@ def main():
         input_path=args.input,
         output_path=args.output,
         min_chars=args.min_chars,
+        source_version=item["source_version_pin"],
     )
     print(json.dumps(stats, indent=2, ensure_ascii=False))
 

@@ -212,7 +212,8 @@ def iter_fineweb_edu_parquet(
 
 
 # Explicit AI4Bharat IndicCorpV2 language/split registry (not older IndicCorp).
-# Maps both Hugging Face split identifiers and ISO language codes to (iso_code, hf_split).
+# Verified against upstream ai4bharat/IndicCorpV2 README configs (23 splits) plus data/en.txt.
+# Maps documented Hugging Face split identifiers and ISO language codes to (iso_code, upstream_split).
 INDICCORP_V2_LANGUAGES: dict[str, tuple[str, str]] = {
     "asm_beng": ("as", "asm_Beng"),
     "as": ("as", "asm_Beng"),
@@ -222,7 +223,6 @@ INDICCORP_V2_LANGUAGES: dict[str, tuple[str, str]] = {
     "brx": ("brx", "brx_Deva"),
     "doi_deva": ("doi", "doi_Deva"),
     "doi": ("doi", "doi_Deva"),
-    "eng_latn": ("en", "en"),
     "en": ("en", "en"),
     "gom_deva": ("gom", "gom_Deva"),
     "gom": ("gom", "gom_Deva"),
@@ -252,7 +252,6 @@ INDICCORP_V2_LANGUAGES: dict[str, tuple[str, str]] = {
     "pa": ("pa", "pan_Guru"),
     "san_deva": ("sa", "san_Deva"),
     "sa": ("sa", "san_Deva"),
-    "sat_olck": ("sat", "santhali"),
     "santhali": ("sat", "santhali"),
     "sat": ("sat", "santhali"),
     "snd_deva": ("sd", "snd_Deva"),

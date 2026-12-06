@@ -1,7 +1,7 @@
 # Invinox 11-Dataset Data Pipeline Audit
 
-**Audit date:** 2026-12-06  
-**Registry state:** All 11 datasets remain `candidate`, `license_review_status: pending`, `acquisition_status: not_authorized`, `download_status: not_downloaded`, `ingestion_status: not_approved`, `training_status: not_approved`.  
+**Audit date:** 2026-12-06
+**Registry state:** All 11 datasets remain `candidate`, `license_review_status: pending`, `acquisition_status: not_authorized`, `download_status: not_downloaded`, `ingestion_status: not_approved`, `training_status: not_approved`.
 **Network & acquisition rule:** Zero real datasets downloaded, ingested, or approved.
 
 ## Classification Summary

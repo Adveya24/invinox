@@ -180,6 +180,28 @@ class IndicCorpV2ReaderTests(unittest.TestCase):
                 )
             )
 
+        for unsupported_alias in ("eng_Latn", "sat_Olck"):
+            with self.assertRaisesRegex(ValueError, "Unsupported IndicCorpV2 language"):
+                list(
+                    iter_indiccorp_v2(
+                        mixed_file,
+                        INDIC_METADATA,
+                        IndicCorpV2SchemaConfig(source_format="jsonl", language=unsupported_alias),
+                    )
+                )
+
+        santhali_file = self.root / "sat.txt"
+        santhali_file.write_text("ᱥᱟᱱᱛᱟᱲᱤ ᱯᱟᱹᱨᱥᱤ ᱨᱮᱱᱟᱜ ᱥᱟンプル ᱚᱞ।\n", encoding="utf-8")
+        sat_rows = list(
+            iter_indiccorp_v2(
+                santhali_file,
+                INDIC_METADATA,
+                IndicCorpV2SchemaConfig(source_format="txt_lines", language="santhali"),
+            )
+        )
+        self.assertEqual(sat_rows[0]["source"]["language"], "sat")
+        self.assertEqual(sat_rows[0]["source"]["source_split"], "santhali")
+
         with self.assertRaisesRegex(ValueError, "conflicts with language"):
             list(
                 iter_indiccorp_v2(
