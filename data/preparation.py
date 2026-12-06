@@ -18,6 +18,7 @@ from data.source_adapters import get_adapter
 
 
 CLASSIFIER_DATASETS = {"uci-sms-spam", "phishing-email-curated"}
+PRIVACY_HOLD_DATASETS = {"phishing-email-curated"}
 SHA256_RE = re.compile(r"^[a-fA-F0-9]{64}$")
 
 
@@ -91,6 +92,8 @@ def _validate_canonical_record(record: Any, dataset_id: str, purpose: str) -> tu
     if source.get("dataset_id") != dataset_id:
         return None, "source_dataset_id_mismatch"
     if source.get("text_state") == "raw_wikitext":
+        return None, "source_text_not_training_ready"
+    if dataset_id == "wikipedia-dumps" and source.get("text_state") != "rendered_plain_text":
         return None, "source_text_not_training_ready"
 
     try:
@@ -200,6 +203,10 @@ def prepare_normalized_jsonl(
         raise ValueError("purpose must be pretraining or classification")
     if adapter.structured_retrieval_only:
         raise ValueError("Structured retrieval sources cannot be flattened into text training")
+    if dataset_id in PRIVACY_HOLD_DATASETS or adapter.privacy_hold:
+        raise PermissionError(
+            f"{dataset_id} processing is disabled until a tested privacy detection/redaction pipeline exists"
+        )
     if purpose == "pretraining" and not adapter.pretraining_candidate:
         raise PermissionError(f"{dataset_id} is not configured as a pretraining source")
     if purpose == "classification" and dataset_id not in CLASSIFIER_DATASETS:
@@ -230,12 +237,14 @@ def prepare_normalized_jsonl(
         "malformed": 0,
         "rejection_reasons": {},
         "script_counts": {},
+        "language_counts": {},
         "split_counts": {},
         "input_sha256": input_hash,
         "source_version": source_version,
     }
     reject_reasons: Counter[str] = Counter()
     scripts: Counter[str] = Counter()
+    languages: Counter[str] = Counter()
 
     if database_path.exists():
         database_path.unlink()
@@ -322,6 +331,9 @@ def prepare_normalized_jsonl(
                     (digest, labels_json, record_json, normalized["language_script"]),
                 )
                 scripts[normalized["language_script"]] += 1
+                lang = normalized["source"].get("language")
+                if lang:
+                    languages[str(lang)] += 1
 
         conn.commit()
         stats["accepted_unique"] = conn.execute(
@@ -331,6 +343,7 @@ def prepare_normalized_jsonl(
         if purpose == "classification":
             stats["split_counts"] = _split_classification(conn, destination)
         else:
+            stats["split_counts"] = {"train": 0, "validation": 0, "test": 0}
             split_handles = {
                 name: (destination / f"{name}.jsonl").open("w", encoding="utf-8")
                 for name in ("train", "validation", "test")
@@ -339,16 +352,16 @@ def prepare_normalized_jsonl(
                 for digest, record_json in conn.execute(
                     "SELECT digest, record_json FROM records WHERE conflict = 0 ORDER BY digest"
                 ):
-                    split_handles[_split_pretraining(digest)].write(record_json + "\n")
-                    stats["split_counts"][_split_pretraining(digest)] = (
-                        stats["split_counts"].get(_split_pretraining(digest), 0) + 1
-                    )
+                    split_name = _split_pretraining(digest)
+                    split_handles[split_name].write(record_json + "\n")
+                    stats["split_counts"][split_name] += 1
             finally:
                 for handle in split_handles.values():
                     handle.close()
 
         stats["rejection_reasons"] = dict(sorted(reject_reasons.items()))
         stats["script_counts"] = dict(sorted(scripts.items()))
+        stats["language_counts"] = dict(sorted(languages.items()))
     finally:
         conn.close()
 

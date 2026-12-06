@@ -4,8 +4,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from unittest.mock import patch
+
 from data.preparation import prepare_normalized_jsonl, detect_script
+from data.raw_readers import iter_uci_sms_tsv, write_canonical_jsonl
 from data.registry import require_ingestion_authorized
+from scripts.prepare_dataset import main as prepare_dataset_main
 
 
 def record(dataset_id, text, version="release-1", labels=None):
@@ -155,6 +159,72 @@ class PreparationTests(unittest.TestCase):
         )
         self.assertEqual(result["accepted_unique"], 1)
         self.assertEqual(result["rejection_reasons"]["low_alphanumeric_ratio"], 1)
+
+    def test_unrendered_wikipedia_without_text_state_is_also_rejected(self):
+        item = record(
+            "wikipedia-dumps",
+            "This Wikipedia record omitted text_state and must fail closed before pretraining.",
+        )
+        self.write_records([item])
+        result = prepare_normalized_jsonl(
+            self.input, self.output, "wikipedia-dumps", "pretraining",
+            source_version="release-1",
+        )
+        self.assertEqual(result["accepted_unique"], 0)
+        self.assertEqual(result["rejection_reasons"]["source_text_not_training_ready"], 1)
+
+    def test_phishing_email_processing_is_disabled_until_privacy_pipeline_exists(self):
+        self.write_records([
+            record("phishing-email-curated", "Suspicious email text", labels={"class": "phishing"})
+        ])
+        with self.assertRaisesRegex(PermissionError, "privacy detection/redaction"):
+            prepare_normalized_jsonl(
+                self.input, self.output, "phishing-email-curated", "classification",
+                source_version="release-1",
+            )
+
+    def test_uci_sms_reader_to_preparation_integration(self):
+        tsv = self.root / "SMSSpamCollection"
+        tsv.write_text(
+            "ham\tHey are we still meeting at 6pm?\n"
+            "ham\tI will call you back later today.\n"
+            "spam\tURGENT! Win a free voucher now\n"
+            "spam\tClaim your exclusive prize code\n",
+            encoding="utf-8",
+        )
+        metadata = {
+            "version": "uci-v1",
+            "license_id": "CC BY 4.0",
+            "source_url": "https://example.invalid/uci",
+            "terms_url": "https://example.invalid/terms",
+        }
+        canonical = self.root / "sms.canonical.jsonl"
+        write_canonical_jsonl(iter_uci_sms_tsv(tsv, metadata), canonical)
+        stats = prepare_normalized_jsonl(
+            canonical, self.output, "uci-sms-spam", "classification",
+            source_version="uci-v1",
+        )
+        self.assertEqual(stats["accepted_unique"], 4)
+        self.assertEqual(sum(stats["split_counts"].values()), 4)
+        self.assertEqual(stats["language_counts"], {"en": 4})
+
+    def test_prepare_dataset_cli_checks_registry_gate(self):
+        with patch(
+            "sys.argv",
+            [
+                "prepare_dataset.py",
+                "--dataset-id",
+                "fineweb-edu",
+                "--purpose",
+                "pretraining",
+                "--input",
+                str(self.input),
+                "--output-dir",
+                str(self.output),
+            ],
+        ):
+            with self.assertRaises(PermissionError):
+                prepare_dataset_main()
 
 
 if __name__ == "__main__":
