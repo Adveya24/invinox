@@ -3,7 +3,7 @@ import argparse
 import json
 from pathlib import Path
 
-from data.raw_readers import (
+from data.acquisition_manifest import verify_manifest_for_input\nfrom data.raw_readers import (
     iter_uci_sms_tsv,
     iter_wikipedia_xml,
     write_canonical_jsonl,
@@ -23,7 +23,7 @@ def main():
         required=True,
         choices=["uci-sms-spam", "wikipedia-dumps"],
     )
-    parser.add_argument("--input", required=True, help="Path to the already acquired local source file")
+    parser.add_argument("--input", required=True, help="Path to the already acquired local source file")\n    parser.add_argument("--manifest", required=True, help="Local copy of the approved acquisition manifest")
     parser.add_argument("--output", required=True, help="New canonical JSONL output path")
     parser.add_argument("--wiki-code", help="Required for Wikipedia, e.g. enwiki or hiwiki")
     parser.add_argument("--include-non-main-namespace", action="store_true")
@@ -65,7 +65,7 @@ def main():
             {
                 "dataset_id": args.dataset_id,
                 "source_version": metadata["version"],
-                "records_written": count,
+                "records_written": count,\n                "verified_input": verified_file,
                 "output": str(Path(args.output)),
                 "network_access": False,
                 "approval_note": (
