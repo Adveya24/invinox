@@ -1,14 +1,15 @@
-"""Offline raw-source readers for the first Invinox dataset formats.
+"""Offline raw-source readers for Invinox dataset files.
 
-These readers only parse files already present on local storage. They never
-download, fetch, or approve datasets. Use scripts/read_dataset.py for the
-registry-gated command-line entry point.
+Readers only parse files already present on local storage. They never download,
+fetch, or approve datasets. Use scripts/read_dataset.py for the registry-gated
+command-line entry point.
 """
 from __future__ import annotations
 
 import bz2
 import gzip
 import json
+import math
 import os
 import re
 import xml.etree.ElementTree as ET
@@ -36,12 +37,7 @@ def iter_uci_sms_tsv(
     path: str | Path,
     source_metadata: dict[str, Any],
 ) -> Iterator[dict[str, Any]]:
-    """Read the original UCI SMS Spam Collection tab-separated text file.
-
-    The expected source layout is one label, one tab, and the remaining message
-    text on each physical line. Splitting only at the first tab preserves any
-    additional tabs inside a message. No message text is logged.
-    """
+    """Read the original UCI SMS Spam Collection tab-separated text file."""
     metadata = _required_metadata(source_metadata)
     source_path = Path(path)
     with source_path.open("r", encoding="utf-8-sig", newline="") as handle:
@@ -68,6 +64,108 @@ def iter_uci_sms_tsv(
                 "language": "en",
             }
             yield {"text": message, "labels": {"class": label}, "source": source}
+
+
+def _load_pyarrow_parquet():
+    try:
+        import pyarrow.parquet as parquet
+    except ImportError as exc:
+        raise RuntimeError(
+            "FineWeb-Edu Parquet reading requires PyArrow. Install it with "
+            "python -m pip install -r requirements-parquet.txt."
+        ) from exc
+    return parquet
+
+
+def _json_scalar(value: Any) -> Any:
+    """Keep supported metadata JSON-safe without serialising complex payloads."""
+    if value is None or isinstance(value, (str, int, bool)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return str(value)
+
+
+def iter_fineweb_edu_parquet(
+    path: str | Path,
+    source_metadata: dict[str, Any],
+    *,
+    batch_size: int = 1024,
+) -> Iterator[dict[str, Any]]:
+    """Stream FineWeb-Edu text rows from one already-local Parquet shard.
+
+    Only the text column and a small allowlist of provenance/quality metadata
+    columns are read. Educational score is preserved as metadata, not treated
+    as factual verification. No file discovery, downloads or network access occur.
+    """
+    metadata = _required_metadata(source_metadata)
+    if batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
+
+    source_path = Path(path)
+    if not source_path.is_file():
+        raise FileNotFoundError(source_path)
+
+    parquet = _load_pyarrow_parquet()
+    parquet_file = parquet.ParquetFile(source_path)
+    available = set(parquet_file.schema_arrow.names)
+    if "text" not in available:
+        raise ValueError("FineWeb-Edu Parquet shard is missing required 'text' column")
+
+    optional_columns = (
+        "id",
+        "url",
+        "date",
+        "dump",
+        "language",
+        "language_score",
+        "score",
+        "token_count",
+    )
+    selected_columns = ["text"] + [
+        name for name in optional_columns if name in available
+    ]
+
+    row_number = 0
+    for batch in parquet_file.iter_batches(
+        batch_size=batch_size,
+        columns=selected_columns,
+        use_threads=True,
+    ):
+        for row in batch.to_pylist():
+            current_row = row_number
+            row_number += 1
+            text_value = row.get("text")
+            if text_value is None:
+                text_value = ""
+            if not isinstance(text_value, str):
+                raise ValueError(
+                    f"FineWeb-Edu text value at row {current_row} is not a string"
+                )
+
+            raw_id = row.get("id")
+            record_id = str(raw_id) if raw_id not in (None, "") else f"row:{current_row}"
+            document_url = row.get("url")
+            language = row.get("language")
+            source = {
+                "dataset_id": "fineweb-edu",
+                "record_id": record_id,
+                "version": metadata["version"],
+                "license_id": metadata["license_id"],
+                "source_url": _json_scalar(document_url) or metadata["source_url"],
+                "catalog_source_url": metadata["source_url"],
+                "terms_url": metadata["terms_url"],
+                "language": _json_scalar(language),
+                "document_url": _json_scalar(document_url),
+                "date": _json_scalar(row.get("date")),
+                "dump": _json_scalar(row.get("dump")),
+                "language_score": _json_scalar(row.get("language_score")),
+                "educational_score": _json_scalar(row.get("score")),
+                "token_count": _json_scalar(row.get("token_count")),
+            }
+            yield {"text": text_value, "labels": {}, "source": source}
 
 
 def _local_name(tag: str) -> str:
@@ -132,12 +230,7 @@ def iter_wikipedia_xml(
     include_redirects: bool = False,
     max_pages: int | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Stream page records from a Wikimedia pages-articles XML dump.
-
-    The latest revision's raw wikitext is retained; templates and markup are
-    deliberately not guessed at or stripped. Only namespace 0 and non-redirect
-    pages are yielded by default. .xml, .xml.bz2 and .xml.gz inputs are accepted.
-    """
+    """Stream pages-articles XML while retaining raw, non-training-ready wikitext."""
     metadata = _required_metadata(source_metadata)
     if not re.fullmatch(r"[a-z0-9-]+wiki", wiki_code):
         raise ValueError("wiki_code must be an edition code such as 'enwiki' or 'hiwiki'")
